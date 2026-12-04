@@ -530,6 +530,8 @@ fn write_data_file(path: &Path, header: &Header, data: &[u8]) -> Result<()> {
         }
     }
 
+    // A BufWriter ignores write errors when it is dropped.
+    writer.flush()?;
     Ok(())
 }
 

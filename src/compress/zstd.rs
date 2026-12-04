@@ -18,6 +18,9 @@ impl<R: Read> Read for ZstdDecompressor<'_, R> {
     }
 }
 
+/// A zstd compressing writer. Call
+/// [`Compressor::finish`](super::Compressor::finish) before you use the
+/// output: when the compressor is dropped, the zstd frame is not complete.
 pub struct ZstdCompressor<'a, W: Write> {
     inner: zstd::Encoder<'a, W>,
 }

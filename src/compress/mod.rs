@@ -23,8 +23,9 @@ pub fn decompressor<'a, R: Read + 'a>(
     }
 }
 
-/// A compressing writer. `flush` flushes; only `finish` ends the
-/// compressed stream.
+/// A compressing writer. `flush` flushes; `finish` ends the compressed
+/// stream. Always call `finish`: a compressor that is dropped can leave
+/// the stream incomplete, or end it and ignore any error.
 pub trait Compressor<W>: Write {
     /// Write the end of the compressed stream, and return the inner writer.
     fn finish(self: Box<Self>) -> std::io::Result<W>;

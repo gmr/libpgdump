@@ -823,10 +823,13 @@ fn read_blob_data<R: Read>(r: &mut R, header: &Header) -> Result<Vec<Blob>> {
 /// Each chunk: length (int), then that many bytes of compressed data.
 /// A length of 0 terminates the sequence.
 fn read_compressed_data<R: Read>(r: &mut R, header: &Header) -> Result<Vec<u8>> {
-    let reader = EntryReader::new(r, header.int_size, header.compression)?;
+    let mut raw = RawEntryReader::new(r, header.int_size);
     let mut decompressed_data = Vec::new();
-    let mut buf_reader = std::io::BufReader::new(reader);
-    buf_reader.read_to_end(&mut decompressed_data)?;
+    compress::decompressor(header.compression, &mut raw)?.read_to_end(&mut decompressed_data)?;
+    // A decompressor can stop at the end of its frame, before the
+    // zero-length chunk that ends the data. Read up to that chunk, so that
+    // the next read starts after the data.
+    std::io::copy(&mut raw, &mut std::io::sink())?;
     Ok(decompressed_data)
 }
 
@@ -984,6 +987,9 @@ impl CustomBlobs<'_> {
 pub(crate) struct ChunkWriter<'a> {
     out: &'a mut dyn Write,
     int_size: u8,
+    /// The largest chunk: [`CHUNK_SIZE`], or less when a length of that
+    /// size does not fit in `int_size` bytes.
+    max: usize,
     buf: Vec<u8>,
 }
 
@@ -993,9 +999,12 @@ const CHUNK_SIZE: usize = 32 * 1024;
 
 impl<'a> ChunkWriter<'a> {
     fn new(out: &'a mut dyn Write, int_size: u8) -> Self {
+        // A length of 2 or more bytes holds CHUNK_SIZE.
+        let fits = (1usize << (8 * u32::from(int_size.min(2)))) - 1;
         Self {
             out,
             int_size,
+            max: CHUNK_SIZE.min(fits),
             buf: Vec::new(),
         }
     }
@@ -1018,9 +1027,9 @@ impl<'a> ChunkWriter<'a> {
 
 impl Write for ChunkWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = buf.len().min(CHUNK_SIZE - self.buf.len());
+        let n = buf.len().min(self.max - self.buf.len());
         self.buf.extend_from_slice(&buf[..n]);
-        if self.buf.len() == CHUNK_SIZE {
+        if self.buf.len() == self.max {
             self.write_chunk()?;
         }
         Ok(n)
@@ -1771,5 +1780,17 @@ mod tests {
             assert_eq!(rows, b"1\tAlice\n");
         }
         assert!(reader.next_data().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_chunk_lengths_fit_in_a_one_byte_integer() {
+        let mut out = Vec::new();
+        let mut chunks = ChunkWriter::new(&mut out, 1);
+        chunks.write_all(&[b'x'; 256]).unwrap();
+        chunks.finish().unwrap();
+        // Chunks of 255 and 1 bytes, then the terminator; each length is a
+        // sign byte and one magnitude byte.
+        assert_eq!(out.len(), 2 + 255 + 2 + 1 + 2);
+        assert_eq!(&out[..2], [0, 255]);
     }
 }

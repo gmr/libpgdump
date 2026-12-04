@@ -38,7 +38,9 @@ impl<W: Write> Write for Lz4Compressor<W> {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
+        // FrameEncoder::flush does not flush the writer that it wraps.
+        self.inner.flush()?;
+        self.inner.get_mut().flush()
     }
 }
 

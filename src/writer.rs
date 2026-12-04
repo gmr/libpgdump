@@ -20,8 +20,12 @@ use crate::types::{Blob, Format, ObjectType};
 ///
 /// The TOC in `metadata` says which entries have data: an entry gets data
 /// when [`Entry::has_data`](crate::Entry::has_data) is true. Write the data
-/// of each of these entries once, and the data of no other entry. The data
-/// can come in any order; pg_dump writes it in TOC order.
+/// of each of these entries once, and the data of no other entry. For
+/// [`seekable`](ArchiveWriter::seekable) and
+/// [`create`](ArchiveWriter::create) output, the data can come in any
+/// order. For [`new`](ArchiveWriter::new) output, write the data in TOC
+/// order, as pg_dump does: pg_restore cannot go back on an input that it
+/// cannot seek, such as a pipe.
 ///
 /// ```no_run
 /// use libpgdump::{ArchiveReader, ArchiveWriter, DataKind, Format};
@@ -79,11 +83,19 @@ type SetOffsets<W> = fn(&mut W, &[OffsetPatch]) -> std::io::Result<()>;
 pub struct DataWriter<'a> {
     data: CustomData<'a>,
     open: &'a mut Option<i32>,
+    /// A write failed, so the output can hold part of a chunk.
+    failed: bool,
 }
 
 impl DataWriter<'_> {
     /// End the entry's data.
+    ///
+    /// This is an error after a write or flush failed: then the data is
+    /// not complete, and the archive cannot be finished.
     pub fn finish(self) -> Result<()> {
+        if self.failed {
+            return Err(failed_error(*self.open));
+        }
         self.data.finish()?;
         *self.open = None;
         Ok(())
@@ -92,12 +104,30 @@ impl DataWriter<'_> {
 
 impl Write for DataWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.data.write(buf)
+        if self.failed {
+            return Err(std::io::Error::other(failed_error(*self.open)));
+        }
+        let result = self.data.write(buf);
+        self.failed = result.is_err();
+        result
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.data.flush()
+        if self.failed {
+            return Err(std::io::Error::other(failed_error(*self.open)));
+        }
+        let result = self.data.flush();
+        self.failed = result.is_err();
+        result
     }
+}
+
+/// The error for a data writer after a write failed.
+fn failed_error(dump_id: Option<i32>) -> Error {
+    Error::DataIntegrity(format!(
+        "dump_id {}: an earlier write of its data failed",
+        dump_id.unwrap_or_default()
+    ))
 }
 
 /// The large objects of one BLOBS entry.
@@ -106,16 +136,30 @@ impl Write for DataWriter<'_> {
 pub struct BlobWriter<'a> {
     blobs: CustomBlobs<'a>,
     open: &'a mut Option<i32>,
+    /// A large object was not written completely.
+    failed: bool,
 }
 
 impl BlobWriter<'_> {
     /// Write one large object, with the data that `data` reads.
+    ///
+    /// When this fails after it started to write, the writer cannot be
+    /// used again, and the archive cannot be finished.
     pub fn add<R: Read>(&mut self, oid: i32, data: &mut R) -> Result<()> {
-        self.blobs.add(oid, data)
+        if self.failed {
+            return Err(failed_error(*self.open));
+        }
+        let result = self.blobs.add(oid, data);
+        // OID 0 is rejected before anything is written.
+        self.failed = result.is_err() && oid != 0;
+        result
     }
 
     /// End the entry's large objects.
     pub fn finish(self) -> Result<()> {
+        if self.failed {
+            return Err(failed_error(*self.open));
+        }
         self.blobs.finish()?;
         *self.open = None;
         Ok(())
@@ -197,6 +241,7 @@ impl<W: Write> ArchiveWriter<W> {
         Ok(DataWriter {
             data: self.inner.table_data(dump_id)?,
             open: &mut self.open,
+            failed: false,
         })
     }
 
@@ -206,6 +251,7 @@ impl<W: Write> ArchiveWriter<W> {
         Ok(BlobWriter {
             blobs: self.inner.blobs(dump_id)?,
             open: &mut self.open,
+            failed: false,
         })
     }
 
@@ -429,6 +475,71 @@ mod tests {
                 .collect();
             assert_eq!(blobs, [(100, &b"one"[..]), (200, &b""[..])]);
         }
+    }
+
+    #[test]
+    fn test_custom_reader_reads_blobs_after_an_empty_lz4_blob() {
+        let (mut toc, table, blobs, _) = toc();
+        toc.header.compression = crate::types::CompressionAlgorithm::Lz4;
+        let mut w = ArchiveWriter::seekable(Cursor::new(Vec::new()), Format::Custom, &toc).unwrap();
+        w.table_data(table).unwrap().finish().unwrap();
+        let mut out = w.blobs(blobs).unwrap();
+        out.add(100, &mut &b""[..]).unwrap();
+        out.add(200, &mut &b"two"[..]).unwrap();
+        out.finish().unwrap();
+        let mut bytes = w.finish().unwrap();
+        bytes.set_position(0);
+
+        let mut reader = crate::format::custom::CustomReader::open(bytes).unwrap();
+        let Some(crate::format::custom::EntryData::Blobs(read)) =
+            reader.read_entry_data(blobs).unwrap()
+        else {
+            panic!("expected blobs");
+        };
+        let read: Vec<_> = read.iter().map(|b| (b.oid, b.data.as_slice())).collect();
+        assert_eq!(read, [(100, &b""[..]), (200, &b"two"[..])]);
+    }
+
+    #[test]
+    fn test_data_writers_fail_after_a_failed_write() {
+        /// An output that takes no bytes.
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("broken"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        /// An input that gives an error.
+        struct BadInput;
+        impl Read for BadInput {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("bad input"))
+            }
+        }
+        let is_integrity = |r: Result<()>| matches!(r, Err(Error::DataIntegrity(_)));
+        let (toc, table, blobs, _) = toc();
+
+        // The TOC stays in the BufWriter, so only the flush fails.
+        let mut w = ArchiveWriter::new(Broken, Format::Custom, &toc).unwrap();
+        let mut out = w.table_data(table).unwrap();
+        out.write_all(b"1\n").unwrap();
+        assert!(out.flush().is_err());
+        assert!(out.write_all(b"2\n").is_err());
+        assert!(is_integrity(out.finish()));
+        assert!(w.finish().is_err());
+
+        let mut w = writer(&toc);
+        let mut out = w.blobs(blobs).unwrap();
+        // OID 0 is rejected before output starts, so the writer stays usable.
+        assert!(out.add(0, &mut &b"x"[..]).is_err());
+        out.add(100, &mut &b"one"[..]).unwrap();
+        assert!(out.add(200, &mut BadInput).is_err());
+        assert!(is_integrity(out.add(300, &mut &b"x"[..])));
+        assert!(is_integrity(out.finish()));
+        assert!(w.finish().is_err());
     }
 
     #[test]
