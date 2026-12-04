@@ -399,7 +399,7 @@ impl DirectoryWriter {
                 // every entry with data, and its blobs TOC member has
                 // pg_dump's name.
                 let toc_name = if format == Format::Directory {
-                    blob_toc_filename(entry)?
+                    blob_toc_filename(entry, header.version)?
                 } else {
                     blobs_toc_name(entry.dump_id)
                 };
@@ -509,7 +509,8 @@ impl BlobSink for BlobFiles<'_> {
 ///
 /// pg_restore opens the name stored in the TOC entry, so keep it: PostgreSQL 16
 /// and earlier write `blobs.toc`, 17 and later `blobs_<dumpid>.toc`. Entries
-/// with no stored name get the modern form.
+/// with no stored name get the form of the archive `version`: pg_restore before
+/// 17 (archive versions before 1.16) always opens `blobs.toc`.
 ///
 /// The name comes from the archive being read, so it is rejected unless it is a
 /// single plain filename; otherwise it could write outside the output directory.
@@ -517,10 +518,11 @@ impl BlobSink for BlobFiles<'_> {
 /// rejected too, because a reader could not tell the two files apart.
 ///
 /// The tar format stores `<dumpid>.dat` for each entry with data, BLOBS
-/// entries too. That name is not the blob TOC file, so it gets the modern form.
-pub(crate) fn blob_toc_filename(entry: &Entry) -> Result<String> {
+/// entries too. That name is not the blob TOC file, so it gets the default form.
+pub(crate) fn blob_toc_filename(entry: &Entry, version: ArchiveVersion) -> Result<String> {
     let name = match entry.filename.as_deref() {
         Some(name) if !name.is_empty() && name != format!("{}.dat", entry.dump_id) => name,
+        _ if version < ArchiveVersion::new(1, 16, 0) => return Ok("blobs.toc".to_string()),
         _ => return Ok(blobs_toc_name(entry.dump_id)),
     };
 
@@ -908,14 +910,18 @@ mod tests {
             offset: 0,
             filename: Some("blobs.toc".to_string()),
         };
-        assert_eq!(blob_toc_filename(&entry).unwrap(), "blobs.toc");
+        let v15 = ArchiveVersion::new(1, 15, 0);
+        let v16 = ArchiveVersion::new(1, 16, 0);
+        assert_eq!(blob_toc_filename(&entry, v16).unwrap(), "blobs.toc");
 
         entry.filename = None;
-        assert_eq!(blob_toc_filename(&entry).unwrap(), "blobs_1.toc");
+        assert_eq!(blob_toc_filename(&entry, v16).unwrap(), "blobs_1.toc");
+        assert_eq!(blob_toc_filename(&entry, v15).unwrap(), "blobs.toc");
 
         // The tar format stores <dumpid>.dat for BLOBS entries.
         entry.filename = Some("1.dat".to_string());
-        assert_eq!(blob_toc_filename(&entry).unwrap(), "blobs_1.toc");
+        assert_eq!(blob_toc_filename(&entry, v16).unwrap(), "blobs_1.toc");
+        assert_eq!(blob_toc_filename(&entry, v15).unwrap(), "blobs.toc");
 
         for name in [
             "../escape.toc",
@@ -928,7 +934,7 @@ mod tests {
         ] {
             entry.filename = Some(name.to_string());
             assert!(
-                blob_toc_filename(&entry).is_err(),
+                blob_toc_filename(&entry, v16).is_err(),
                 "expected {name} to be rejected"
             );
         }
