@@ -179,11 +179,15 @@ impl ArchiveWriter<File> {
         metadata: &ArchiveMetadata,
     ) -> Result<Self> {
         let path = path.as_ref();
-        let tmp_path = path.with_extension("tmp");
+        // Add ".tmp" to the full file name, so that the temporary path is
+        // never the same as `path`, also when `path` ends in ".tmp".
+        let mut tmp_name = path.as_os_str().to_owned();
+        tmp_name.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_name);
         let file = File::create(&tmp_path)?;
         let tmp = TmpFile {
             sync: file.try_clone()?,
-            tmp: tmp_path,
+            tmp: Some(tmp_path),
             path: path.to_path_buf(),
         };
         let mut writer = Self::seekable(file, format, metadata)?;
@@ -349,22 +353,29 @@ fn set_offsets<W: Write + Seek>(out: &mut W, offsets: &[OffsetPatch]) -> std::io
 struct TmpFile {
     /// A handle to the same file, to sync it.
     sync: File,
-    tmp: PathBuf,
+    /// The temporary path. A successful commit sets it to `None`.
+    tmp: Option<PathBuf>,
     path: PathBuf,
 }
 
 impl TmpFile {
-    fn commit(self) -> Result<()> {
+    fn commit(mut self) -> Result<()> {
         self.sync.sync_all()?;
-        std::fs::rename(&self.tmp, &self.path)?;
+        if let Some(tmp) = &self.tmp {
+            std::fs::rename(tmp, &self.path)?;
+        }
+        // The rename is complete, so drop must not remove a file.
+        self.tmp = None;
         Ok(())
     }
 }
 
 impl Drop for TmpFile {
     fn drop(&mut self) {
-        // After a commit the file is gone, so this does nothing.
-        let _ = std::fs::remove_file(&self.tmp);
+        // Only when commit did not run or failed.
+        if let Some(tmp) = &self.tmp {
+            let _ = std::fs::remove_file(tmp);
+        }
     }
 }
 
@@ -549,5 +560,25 @@ mod tests {
         let path = dir.path().join("out.dump");
         drop(ArchiveWriter::create(&path, Format::Custom, &toc).unwrap());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_create_keeps_a_destination_that_ends_in_tmp() {
+        let (toc, table, blobs, _) = toc();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup.tmp");
+        let mut w = ArchiveWriter::create(&path, Format::Custom, &toc).unwrap();
+        let mut out = w.table_data(table).unwrap();
+        out.write_all(b"1\n").unwrap();
+        out.finish().unwrap();
+        let mut out = w.blobs(blobs).unwrap();
+        out.add(100, &mut &b"blob"[..]).unwrap();
+        out.finish().unwrap();
+        w.finish().unwrap();
+
+        assert!(path.exists());
+        let archive = ArchiveReader::open(&path).unwrap().read_all().unwrap();
+        assert_eq!(archive.data[&table], b"1\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
