@@ -704,8 +704,10 @@ fn scan_unpositioned_blocks<R: Read + Seek>(
     loop {
         let pos = r.stream_position()?;
         let mut type_byte = [0u8; 1];
-        if r.read(&mut type_byte)? == 0 {
-            return Ok(offsets);
+        // read_exact retries Interrupted reads; EOF here ends the data blocks.
+        match r.read_exact(&mut type_byte) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(offsets),
+            result => result?,
         }
         let block_type = parse_block_type(type_byte[0])?;
         offsets.insert(read_int(r, int_size)?, pos);
