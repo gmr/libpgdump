@@ -5,7 +5,6 @@ use std::path::Path;
 use crate::entry::Entry;
 use crate::error::{Error, Result};
 use crate::format::ArchiveMetadata;
-use crate::format::tar;
 use crate::header::Header;
 use crate::sort;
 use crate::types::{
@@ -127,22 +126,15 @@ impl Dump {
 
     /// Save the dump to a file or directory.
     ///
-    /// For custom format (`-Fc`), writes to a temporary file first, then
-    /// atomically renames to avoid leaving a partial file on failure.
+    /// For custom (`-Fc`) and tar (`-Ft`) format, writes to a temporary file
+    /// first, then atomically renames to avoid leaving a partial file on
+    /// failure.
     /// For directory format (`-Fd`), writes directly to the directory.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let path = path.as_ref();
-        match self.header.format {
-            Format::Tar => tar::write_archive(path, &self.to_archive_data()),
-            format => self.write_streamed(path, format),
-        }
-    }
-
-    /// Write through [`ArchiveWriter`], from the data in memory, without a
-    /// copy of it.
-    fn write_streamed(&self, path: &Path, format: Format) -> Result<()> {
+        // Through ArchiveWriter, from the data in memory, without a copy of it.
         let metadata = self.metadata();
-        let writer = ArchiveWriter::create(path, format, &metadata)?;
+        let writer = ArchiveWriter::create(path, self.header.format, &metadata)?;
         crate::writer::write_entries(writer, &metadata.entries, &self.data, &self.blobs)?;
         Ok(())
     }
@@ -173,21 +165,6 @@ impl Dump {
             self.header.compression = CompressionAlgorithm::None;
         }
         self.header.format = format;
-    }
-
-    fn to_archive_data(&self) -> ArchiveData {
-        let metadata = self.metadata();
-
-        ArchiveData {
-            header: metadata.header,
-            timestamp: metadata.timestamp,
-            dbname: metadata.dbname,
-            server_version: metadata.server_version,
-            dump_version: metadata.dump_version,
-            entries: metadata.entries,
-            data: self.data.clone(),
-            blobs: self.blobs.clone(),
-        }
     }
 
     // -- Accessors --

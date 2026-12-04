@@ -25,16 +25,16 @@ The public API is `Dump::load(path)` / `Dump::save(path)` in `src/dump.rs`. `loa
 
 `ArchiveReader` in `src/reader.rs` reads any format's data in a single pass, one entry at a time, from a path or (custom and tar) from any `Read`. `Dump::load()` is built on it: it reads every entry into memory and checks that each entry the TOC says has data got it. `CustomReader` is the random-access reader for seekable custom archives. The per-format stream state lives in the format modules (`CustomStream` in `custom.rs`, `TarStream` in `tar.rs`); `reader.rs` only dispatches to them.
 
-`ArchiveWriter` in `src/writer.rs` writes an archive one entry at a time, through a per-format `Sink`: `CustomWriter` in `custom.rs` (TOC first, then data blocks; on a seekable output it goes back to set the data offsets, on a pipe they stay `NotSet`) or `DirectoryWriter` in `directory.rs` (a file per entry, then `toc.dat`). `ArchiveWriter` checks that the data matches the TOC (`Entry::has_data`); the format writers only lay out the bytes. `Dump::save()` uses it for the custom and directory formats. Compressors end their stream only on `Compressor::finish`, not on `flush`.
+`ArchiveWriter` in `src/writer.rs` writes an archive one entry at a time, through a per-format `Sink`: `CustomWriter` in `custom.rs` (TOC first, then data blocks; on a seekable output it goes back to set the data offsets, on a pipe they stay `NotSet`) `DirectoryWriter` in `directory.rs` (a file per entry, then `toc.dat`), or `TarWriter` in `tar.rs` (`toc.dat` first, then each member through one temporary file, because a tar header holds the member size; a small member stays in memory). For `new` (pipe) and tar output, `ArchiveWriter` rejects data out of TOC order. `ArchiveWriter` checks that the data matches the TOC (`Entry::has_data`); the format writers only lay out the bytes. `Dump::save()` uses it for every format. Compressors end their stream only on `Compressor::finish`, not on `flush`.
 
 ### Format readers/writers
 
-Each format has its own TOC reader (`read_metadata`) in `src/format/`; tar also has `write_archive`, which stages its members with `DirectoryWriter`:
+Each format has its own TOC reader (`read_metadata`) in `src/format/`. Directory and tar build `toc.dat` with `directory::toc_dat`:
 - `custom.rs` — Custom format (Fc), binary stream with TOC + data blocks
 - `directory.rs` — Directory format (Fd), `toc.dat` file + per-entry `.dat` files
 - `tar.rs` — Tar format (Ft), standard tar archive with `toc.dat` + data files
 
-All three share the `ArchiveData` intermediate struct (defined in `custom.rs`) that `Dump` converts to/from.
+`ArchiveReader::read_all` returns the `ArchiveData` struct (defined in `types.rs`) that `Dump::load` is built from. `Dump::save` writes from its own maps through `ArchiveWriter`, with no copy.
 
 ### Core modules
 

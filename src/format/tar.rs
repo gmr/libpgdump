@@ -1,13 +1,16 @@
 use std::collections::VecDeque;
-use std::io::{BufReader, Read, Write};
+use std::fmt::Write as _;
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
+
+use tempfile::SpooledTempFile;
 
 use crate::error::{Error, Result};
 use crate::format::ArchiveMetadata;
 use crate::format::directory;
-use crate::header::Header;
-use crate::types::{ArchiveData, BlockType, CompressionAlgorithm, Format, ObjectType};
-use crate::writer::{ArchiveWriter, write_entries};
+use crate::types::{BlockType, CompressionAlgorithm, Format, ObjectType};
+use crate::version::ArchiveVersion;
+use crate::writer::{BlobSink, DataSink};
 
 pub(crate) const TAR_BLOCK_SIZE: usize = 512;
 
@@ -284,76 +287,127 @@ fn padding(size: usize) -> usize {
     (TAR_BLOCK_SIZE - size % TAR_BLOCK_SIZE) % TAR_BLOCK_SIZE
 }
 
-/// Write a tar format archive to the given path.
-pub fn write_archive(path: &Path, archive: &ArchiveData) -> Result<()> {
-    // Tar format does not support compression
-    if archive.header.compression != CompressionAlgorithm::None {
-        return Err(Error::UnsupportedCompression(
-            archive.header.compression as u8,
-        ));
+/// Writes a tar archive to a stream, one member at a time.
+///
+/// A tar member header holds the size of the member, so the data of each
+/// member goes into a temporary file first, then into the archive. Only
+/// one member is in the temporary file at a time, and a small one stays in
+/// memory.
+///
+/// pg_restore reads a tar archive in one pass, so the data must come in TOC
+/// order, as pg_dump writes it: `toc.dat`, the data of each entry, then
+/// `restore.sql`. [`ArchiveWriter`](crate::ArchiveWriter) checks the order.
+pub(crate) struct TarWriter<W: Write> {
+    out: W,
+    /// The data of the member that is being written.
+    scratch: BufWriter<SpooledTempFile>,
+    /// Gives the blobs TOC member name.
+    version: ArchiveVersion,
+}
+
+/// The size up to which a member stays in memory.
+const IN_MEMORY: usize = 1 << 20;
+
+impl<W: Write> TarWriter<W> {
+    /// Write the `toc.dat` member.
+    pub(crate) fn new(mut out: W, metadata: &ArchiveMetadata) -> Result<Self> {
+        let compression = metadata.header.compression;
+        if compression != CompressionAlgorithm::None {
+            return Err(Error::UnsupportedCompression(compression as u8));
+        }
+        let (toc, _) = directory::toc_dat(metadata, Format::Tar)?;
+        write_tar_member(&mut out, "toc.dat", &toc)?;
+        Ok(Self {
+            out,
+            scratch: BufWriter::new(SpooledTempFile::new(IN_MEMORY)),
+            version: metadata.header.version,
+        })
     }
 
-    // Write to a temp directory first, then bundle into tar
-    let tmp = tempfile::TempDir::new().map_err(Error::Io)?;
-
-    // Write the members as files, then put them together in order.
-    let metadata = ArchiveMetadata {
-        header: Header {
-            format: Format::Tar,
-            ..archive.header.clone()
-        },
-        timestamp: archive.timestamp.clone(),
-        dbname: archive.dbname.clone(),
-        server_version: archive.server_version.clone(),
-        dump_version: archive.dump_version.clone(),
-        entries: archive.entries.clone(),
-    };
-    let files = ArchiveWriter::tar_files(tmp.path(), &metadata)?;
-    write_entries(files, &archive.entries, &archive.data, &archive.blobs)?;
-
-    // Bundle directory contents into tar
-    let file = std::fs::File::create(path)?;
-    let mut writer = std::io::BufWriter::new(file);
-
-    // Add toc.dat first
-    let toc_data = std::fs::read(tmp.path().join("toc.dat"))?;
-    write_tar_member(&mut writer, "toc.dat", &toc_data)?;
-
-    // Add data files and blob files in TOC entry order. pg_restore reads tar
-    // archives sequentially and fails if a data member comes before the member
-    // of an earlier TOC entry. Tar archives are never compressed, so the
-    // filenames have no compression suffix.
-    for entry in &archive.entries {
-        if archive.data.contains_key(&entry.dump_id) {
-            let name = format!("{}.dat", entry.dump_id);
-            let data = std::fs::read(tmp.path().join(&name))?;
-            write_tar_member(&mut writer, &name, &data)?;
-        }
-
-        if let Some(blobs) = archive.blobs.get(&entry.dump_id) {
-            // As pg_dump does: the blob members, then the blobs TOC.
-            for blob in blobs {
-                let name = format!("blob_{}.dat", blob.oid);
-                let data = std::fs::read(tmp.path().join(&name))?;
-                write_tar_member(&mut writer, &name, &data)?;
-            }
-
-            // pg_dump's name: the TOC stores <dump_id>.dat for this entry.
-            let toc_name = directory::blobs_toc_name(entry.dump_id);
-            let toc_data = std::fs::read(tmp.path().join(&toc_name))?;
-            write_tar_member(&mut writer, &toc_name, &toc_data)?;
-        }
+    /// Write the temporary file as the member `name`, then empty it.
+    fn append(&mut self, name: &str) -> Result<()> {
+        let size = self.scratch.stream_position()?;
+        self.scratch.rewind()?;
+        write_member(
+            &mut self.out,
+            name,
+            size,
+            &mut self.scratch.get_mut().take(size),
+        )?;
+        self.scratch.rewind()?;
+        self.scratch.get_mut().set_len(0)?;
+        Ok(())
     }
 
-    // Write restore.sql placeholder
-    let restore_sql = b"-- This file is included for convenience.\n-- Edit $$PATH$$ references to point to extracted files.\n";
-    write_tar_member(&mut writer, "restore.sql", restore_sql)?;
+    /// Start the `<dump_id>.dat` member.
+    pub(crate) fn table_data(&mut self, dump_id: i32) -> Result<TarData<'_, W>> {
+        Ok(TarData { tar: self, dump_id })
+    }
 
-    // EOF marker: two blocks of NULLs
-    writer.write_all(&[0u8; TAR_BLOCK_SIZE * 2])?;
-    writer.flush()?;
+    /// Start the large objects of `dump_id`: a `blob_<oid>.dat` member for
+    /// each, then the blobs TOC member.
+    pub(crate) fn blobs(&mut self, dump_id: i32) -> Result<TarBlobs<'_, W>> {
+        Ok(TarBlobs {
+            tar: self,
+            dump_id,
+            toc: String::new(),
+        })
+    }
 
-    Ok(())
+    /// Write `restore.sql` and the end of the archive.
+    pub(crate) fn finish(mut self) -> Result<W> {
+        let restore_sql = b"-- This file is included for convenience.\n-- Edit $$PATH$$ references to point to extracted files.\n";
+        write_tar_member(&mut self.out, "restore.sql", restore_sql)?;
+        // The end of the archive: two blocks of zeros.
+        self.out.write_all(&[0u8; TAR_BLOCK_SIZE * 2])?;
+        Ok(self.out)
+    }
+}
+
+/// The data of one entry in a tar archive.
+pub(crate) struct TarData<'a, W: Write> {
+    tar: &'a mut TarWriter<W>,
+    dump_id: i32,
+}
+
+impl<W: Write> Write for TarData<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tar.scratch.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tar.scratch.flush()
+    }
+}
+
+impl<W: Write> DataSink for TarData<'_, W> {
+    fn finish(self: Box<Self>) -> Result<()> {
+        self.tar.append(&format!("{}.dat", self.dump_id))
+    }
+}
+
+/// The large objects of one BLOBS entry in a tar archive.
+pub(crate) struct TarBlobs<'a, W: Write> {
+    tar: &'a mut TarWriter<W>,
+    dump_id: i32,
+    /// The blobs TOC: a line `<oid> blob_<oid>.dat` for each large object.
+    toc: String,
+}
+
+impl<W: Write> BlobSink for TarBlobs<'_, W> {
+    fn add(&mut self, oid: i32, data: &mut dyn Read) -> Result<()> {
+        std::io::copy(data, &mut self.tar.scratch)?;
+        let name = format!("blob_{oid}.dat");
+        self.tar.append(&name)?;
+        // Writing to a String does not fail.
+        let _ = writeln!(self.toc, "{oid} {name}");
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<()> {
+        let name = directory::default_blob_toc_name(self.dump_id, self.tar.version);
+        write_tar_member(&mut self.tar.out, &name, self.toc.as_bytes())
+    }
 }
 
 // -- Tar parsing --
@@ -382,16 +436,17 @@ fn parse_tar_size(header: &[u8]) -> Result<usize> {
 
 /// Write a single tar member (header + data + padding).
 fn write_tar_member<W: Write>(w: &mut W, name: &str, data: &[u8]) -> Result<()> {
-    let header = build_tar_header(name, data.len())?;
-    w.write_all(&header)?;
-    w.write_all(data)?;
+    write_member(w, name, data.len() as u64, &mut &data[..])
+}
 
-    // Pad to 512-byte boundary
-    let padding = padding(data.len());
-    if padding > 0 {
-        w.write_all(&vec![0u8; padding])?;
-    }
-
+/// Write a tar member of `size` bytes that `data` reads, then the padding
+/// to the next block.
+fn write_member<W: Write>(w: &mut W, name: &str, size: u64, data: &mut dyn Read) -> Result<()> {
+    let size = usize::try_from(size)
+        .map_err(|_| Error::DataIntegrity(format!("tar member {name} is too large")))?;
+    w.write_all(&build_tar_header(name, size)?)?;
+    std::io::copy(data, w)?;
+    w.write_all(&[0u8; TAR_BLOCK_SIZE][..padding(size)])?;
     Ok(())
 }
 
@@ -458,7 +513,17 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::header::Header;
     use crate::reader::ArchiveReader;
+    use crate::types::ArchiveData;
+    use crate::writer::{ArchiveWriter, toc_of, write_entries};
+
+    /// Write a whole archive, as `Dump::save` does.
+    fn write_archive(path: &Path, archive: &ArchiveData) -> Result<()> {
+        let toc = toc_of(archive);
+        let writer = ArchiveWriter::create(path, Format::Tar, &toc)?;
+        write_entries(writer, &archive.entries, &archive.data, &archive.blobs)
+    }
 
     /// Read a whole archive, as `Dump::load` does.
     fn read_archive(path: &Path) -> Result<ArchiveData> {
@@ -615,10 +680,20 @@ mod tests {
                 "toc.dat",
                 "blob_100.dat",
                 "blob_200.dat",
-                "blobs_1.toc",
+                "blobs.toc",
                 "restore.sql"
             ]
         );
+
+        // From archive version 1.16 (PostgreSQL 17), pg_dump names the blobs
+        // TOC member after the entry.
+        let mut v16 = archive.clone();
+        v16.header.version = ArchiveVersion::new(1, 16, 0);
+        let tmp16 = tempfile::NamedTempFile::new().unwrap();
+        write_archive(tmp16.path(), &v16).unwrap();
+        let members16 = tar_members(&std::fs::read(tmp16.path()).unwrap());
+        assert_eq!(members16[3].0, "blobs_1.toc");
+        assert_eq!(read_archive(tmp16.path()).unwrap().blobs[&1].len(), 2);
 
         // libpgdump 2.x wrote the blobs TOC before the blob members.
         let mut old = Vec::new();
@@ -669,7 +744,7 @@ mod tests {
         let mut members = tar_members(&std::fs::read(tmp.path()).unwrap());
         // The OIDs agree with the members, but the filename does not.
         for (name, data) in &mut members {
-            if name == "blobs_1.toc" {
+            if name == "blobs.toc" {
                 *data = b"100 missing.dat\n200 blob_200.dat\n".to_vec();
             }
         }

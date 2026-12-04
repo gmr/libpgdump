@@ -230,3 +230,23 @@ fn test_pg_restore_reads_streamed_directory() {
     );
     assert_readable(&path);
 }
+
+/// A tar archive streamed to a pipe must restore, from a custom source
+/// with compressed data.
+#[test]
+fn test_pg_restore_reads_streamed_tar() {
+    let Some(source) = bootstrap_fixture("dump.compressed") else {
+        return;
+    };
+    let reader = ArchiveReader::open(&source).unwrap();
+    let mut metadata = reader.metadata().clone();
+    metadata.header.compression = CompressionAlgorithm::None;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streamed.tar");
+    let file = std::fs::File::create(&path).unwrap();
+    copy_archive(
+        reader,
+        ArchiveWriter::new(file, Format::Tar, &metadata).unwrap(),
+    );
+    assert_readable(&path);
+}

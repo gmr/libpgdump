@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 
-use libpgdump::{ArchiveReader, ArchiveWriter, CustomReader, DataKind, EntryData, Format};
+use libpgdump::{
+    ArchiveReader, ArchiveWriter, CompressionAlgorithm, CustomReader, DataKind, EntryData, Format,
+};
 
 type Blobs = Vec<(i32, Vec<u8>)>;
 
@@ -171,5 +173,16 @@ fn test_stream_copy_matches_reference() {
         );
         let reader = ArchiveReader::open(&out).unwrap();
         assert!(stream(reader) == expected, "{name} directory copy differs");
+
+        // To a tar archive, through a pipe. Tar has no compression.
+        let mut tar_metadata = metadata.clone();
+        tar_metadata.header.compression = CompressionAlgorithm::None;
+        let mut piped = Vec::new();
+        copy_archive(
+            open(),
+            ArchiveWriter::new(&mut piped, Format::Tar, &tar_metadata).unwrap(),
+        );
+        let reader = ArchiveReader::from_reader(piped.as_slice()).unwrap();
+        assert!(stream(reader) == expected, "{name} tar copy differs");
     }
 }
