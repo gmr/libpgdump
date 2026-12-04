@@ -102,7 +102,21 @@ pub fn write_archive(dir: &Path, archive: &ArchiveData) -> Result<()> {
     write_int(&mut toc_file, entry_count, toc_header.int_size)?;
 
     for entry in &archive.entries {
-        write_entry(&mut toc_file, entry, &toc_header)?;
+        // pg_restore opens the blobs TOC by the stored name. A tar archive
+        // stores `<dump_id>.dat` there, so store the name that is written.
+        if entry.desc == ObjectType::Blobs && archive.header.format == Format::Directory {
+            let filename = Some(blob_toc_filename(entry)?);
+            write_entry(
+                &mut toc_file,
+                &Entry {
+                    filename,
+                    ..entry.clone()
+                },
+                &toc_header,
+            )?;
+        } else {
+            write_entry(&mut toc_file, entry, &toc_header)?;
+        }
     }
 
     // Write data files
@@ -529,9 +543,12 @@ fn write_data_file(path: &Path, header: &Header, data: &[u8]) -> Result<()> {
 /// single plain filename; otherwise it could write outside the output directory.
 /// A name that could also be a data, blob, `toc.dat` or `restore.sql` file is
 /// rejected too, because a reader could not tell the two files apart.
+///
+/// The tar format stores `<dumpid>.dat` for each entry with data, BLOBS
+/// entries too. That name is not the blob TOC file, so it gets the modern form.
 pub(crate) fn blob_toc_filename(entry: &Entry) -> Result<String> {
     let name = match entry.filename.as_deref() {
-        Some(name) if !name.is_empty() => name,
+        Some(name) if !name.is_empty() && name != format!("{}.dat", entry.dump_id) => name,
         _ => return Ok(format!("blobs_{}.toc", entry.dump_id)),
     };
 
@@ -937,6 +954,10 @@ mod tests {
         assert_eq!(blob_toc_filename(&entry).unwrap(), "blobs.toc");
 
         entry.filename = None;
+        assert_eq!(blob_toc_filename(&entry).unwrap(), "blobs_1.toc");
+
+        // The tar format stores <dumpid>.dat for BLOBS entries.
+        entry.filename = Some("1.dat".to_string());
         assert_eq!(blob_toc_filename(&entry).unwrap(), "blobs_1.toc");
 
         for name in [
