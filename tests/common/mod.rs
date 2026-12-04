@@ -23,7 +23,7 @@ pub fn data_path(name: &str) -> PathBuf {
 pub fn copy_archive<R: std::io::Read, W: std::io::Write>(
     mut reader: libpgdump::ArchiveReader<R>,
     mut writer: libpgdump::ArchiveWriter<W>,
-) -> W {
+) {
     use libpgdump::DataKind;
     while let Some(item) = reader.next_data().unwrap() {
         match item.kind {
@@ -41,5 +41,5 @@ pub fn copy_archive<R: std::io::Read, W: std::io::Write>(
             }
         }
     }
-    writer.finish().unwrap()
+    writer.finish().unwrap();
 }

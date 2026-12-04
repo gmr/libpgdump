@@ -25,11 +25,11 @@ The public API is `Dump::load(path)` / `Dump::save(path)` in `src/dump.rs`. `loa
 
 `ArchiveReader` in `src/reader.rs` reads any format's data in a single pass, one entry at a time, from a path or (custom and tar) from any `Read`. `Dump::load()` is built on it: it reads every entry into memory and checks that each entry the TOC says has data got it. `CustomReader` is the random-access reader for seekable custom archives. The per-format stream state lives in the format modules (`CustomStream` in `custom.rs`, `TarStream` in `tar.rs`); `reader.rs` only dispatches to them.
 
-`ArchiveWriter` in `src/writer.rs` writes a custom archive in one pass: the TOC first, then each entry's data (`CustomWriter` in `custom.rs`). `ArchiveWriter` checks that the data matches the TOC (`Entry::has_data`); `CustomWriter` only lays out the bytes. On a seekable output it goes back to set the data offsets; on a pipe they stay `NotSet`. `Dump::save()` uses it for the custom format. Compressors end their stream only on `Compressor::finish`, not on `flush`.
+`ArchiveWriter` in `src/writer.rs` writes an archive one entry at a time, through a per-format `Sink`: `CustomWriter` in `custom.rs` (TOC first, then data blocks; on a seekable output it goes back to set the data offsets, on a pipe they stay `NotSet`) or `DirectoryWriter` in `directory.rs` (a file per entry, then `toc.dat`). `ArchiveWriter` checks that the data matches the TOC (`Entry::has_data`); the format writers only lay out the bytes. `Dump::save()` uses it for the custom and directory formats. Compressors end their stream only on `Compressor::finish`, not on `flush`.
 
 ### Format readers/writers
 
-Each format has its own TOC reader (`read_metadata`) in `src/format/`; directory and tar also have `write_archive`:
+Each format has its own TOC reader (`read_metadata`) in `src/format/`; tar also has `write_archive`, which stages its members with `DirectoryWriter`:
 - `custom.rs` — Custom format (Fc), binary stream with TOC + data blocks
 - `directory.rs` — Directory format (Fd), `toc.dat` file + per-entry `.dat` files
 - `tar.rs` — Tar format (Ft), standard tar archive with `toc.dat` + data files

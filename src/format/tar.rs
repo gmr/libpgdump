@@ -7,6 +7,7 @@ use crate::format::ArchiveMetadata;
 use crate::format::directory;
 use crate::header::Header;
 use crate::types::{ArchiveData, BlockType, CompressionAlgorithm, Format, ObjectType};
+use crate::writer::{ArchiveWriter, write_entries};
 
 pub(crate) const TAR_BLOCK_SIZE: usize = 512;
 
@@ -295,15 +296,20 @@ pub fn write_archive(path: &Path, archive: &ArchiveData) -> Result<()> {
     // Write to a temp directory first, then bundle into tar
     let tmp = tempfile::TempDir::new().map_err(Error::Io)?;
 
-    // Write using directory format logic
-    let dir_archive = ArchiveData {
+    // Write the members as files, then put them together in order.
+    let metadata = ArchiveMetadata {
         header: Header {
-            format: Format::Tar, // toc.dat stores archTar
+            format: Format::Tar,
             ..archive.header.clone()
         },
-        ..archive.clone()
+        timestamp: archive.timestamp.clone(),
+        dbname: archive.dbname.clone(),
+        server_version: archive.server_version.clone(),
+        dump_version: archive.dump_version.clone(),
+        entries: archive.entries.clone(),
     };
-    directory::write_archive(tmp.path(), &dir_archive)?;
+    let files = ArchiveWriter::tar_files(tmp.path(), &metadata)?;
+    write_entries(files, &archive.entries, &archive.data, &archive.blobs)?;
 
     // Bundle directory contents into tar
     let file = std::fs::File::create(path)?;
@@ -332,7 +338,8 @@ pub fn write_archive(path: &Path, archive: &ArchiveData) -> Result<()> {
                 write_tar_member(&mut writer, &name, &data)?;
             }
 
-            let toc_name = directory::blob_toc_filename(entry)?;
+            // pg_dump's name: the TOC stores <dump_id>.dat for this entry.
+            let toc_name = directory::blobs_toc_name(entry.dump_id);
             let toc_data = std::fs::read(tmp.path().join(&toc_name))?;
             write_tar_member(&mut writer, &toc_name, &toc_data)?;
         }
@@ -674,11 +681,13 @@ mod tests {
 
     #[test]
     fn test_tar_round_trip_with_stored_blobs_toc_name() {
+        // A tar archive uses pg_dump's member name, whatever the TOC held.
         let archive = blobs_archive("large_objects.toc");
         let tmp = tempfile::NamedTempFile::new().unwrap();
         write_archive(tmp.path(), &archive).unwrap();
         let parsed = read_archive(tmp.path()).unwrap();
         assert_eq!(parsed.blobs[&1].len(), 2);
+        assert_eq!(parsed.entries[0].filename.as_deref(), Some("1.dat"));
     }
 
     #[test]

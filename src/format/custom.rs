@@ -13,6 +13,7 @@ use crate::io::primitives::{
 };
 use crate::types::{BlockType, CompressionAlgorithm, Format, ObjectType, OffsetState, Section};
 use crate::version::{ArchiveVersion, MAX_VERSION, MIN_VERSION};
+use crate::writer::{BlobSink, DataSink};
 
 pub use crate::types::{ArchiveData, Blob, Timestamp};
 
@@ -867,12 +868,7 @@ impl<W: Write> CustomWriter<W> {
             inner: out,
             pos: start,
         };
-        write_header(&mut out, &header)?;
-        write_timestamp(&mut out, &metadata.timestamp, int_size)?;
-        write_string(&mut out, Some(&metadata.dbname), int_size)?;
-        write_string(&mut out, Some(&metadata.server_version), int_size)?;
-        write_string(&mut out, Some(&metadata.dump_version), int_size)?;
-        write_int(&mut out, metadata.entries.len() as i32, int_size)?;
+        write_toc_start(&mut out, &header, metadata)?;
 
         let mut offset_pos = HashMap::new();
         for entry in &metadata.entries {
@@ -936,9 +932,9 @@ impl<W: Write> CustomWriter<W> {
 /// The data of one data block, compressed into chunks.
 pub(crate) struct CustomData<'a>(Box<dyn compress::Compressor<ChunkWriter<'a>> + 'a>);
 
-impl CustomData<'_> {
+impl DataSink for CustomData<'_> {
     /// End the compressed data, then the block.
-    pub(crate) fn finish(self) -> Result<()> {
+    fn finish(self: Box<Self>) -> Result<()> {
         self.0.finish()?.finish()
     }
 }
@@ -960,23 +956,18 @@ pub(crate) struct CustomBlobs<'a> {
     compression: CompressionAlgorithm,
 }
 
-impl CustomBlobs<'_> {
+impl BlobSink for CustomBlobs<'_> {
     /// Write one large object: its OID, then its data as compressed chunks.
-    pub(crate) fn add(&mut self, oid: i32, data: &mut dyn Read) -> Result<()> {
-        if oid == 0 {
-            return Err(Error::DataIntegrity(
-                "large object OID 0 is not valid".into(),
-            ));
-        }
+    fn add(&mut self, oid: i32, data: &mut dyn Read) -> Result<()> {
         write_int(self.out, oid, self.int_size)?;
         let chunks = ChunkWriter::new(&mut *self.out, self.int_size);
-        let mut blob = CustomData(compress::compressor(self.compression, chunks)?);
+        let mut blob = Box::new(CustomData(compress::compressor(self.compression, chunks)?));
         std::io::copy(data, &mut blob)?;
         blob.finish()
     }
 
     /// Write the zero OID that ends the block.
-    pub(crate) fn finish(self) -> Result<()> {
+    fn finish(self: Box<Self>) -> Result<()> {
         write_int(self.out, 0, self.int_size)
     }
 }
@@ -1059,7 +1050,25 @@ impl<W: Write> Write for Counter<W> {
     }
 }
 
-fn write_header<W: std::io::Write>(w: &mut W, header: &Header) -> Result<()> {
+/// Write the archive header, the TOC's fixed fields and its entry count.
+/// The custom and directory formats share this layout.
+pub(crate) fn write_toc_start<W: Write>(
+    w: &mut W,
+    header: &Header,
+    metadata: &ArchiveMetadata,
+) -> Result<()> {
+    let int_size = header.int_size;
+    write_header(w, header)?;
+    write_timestamp(w, &metadata.timestamp, int_size)?;
+    write_string(w, Some(&metadata.dbname), int_size)?;
+    write_string(w, Some(&metadata.server_version), int_size)?;
+    write_string(w, Some(&metadata.dump_version), int_size)?;
+    let count = i32::try_from(metadata.entries.len())
+        .map_err(|_| Error::DataIntegrity("too many TOC entries".into()))?;
+    write_int(w, count, int_size)
+}
+
+fn write_header<W: Write>(w: &mut W, header: &Header) -> Result<()> {
     w.write_all(MAGIC)?;
     write_byte(w, header.version.major)?;
     write_byte(w, header.version.minor)?;
@@ -1089,8 +1098,9 @@ fn write_header<W: std::io::Write>(w: &mut W, header: &Header) -> Result<()> {
     Ok(())
 }
 
-/// Write a TOC entry, up to and not including its data offset.
-fn write_entry<W: Write>(w: &mut W, entry: &Entry, header: &Header) -> Result<()> {
+/// Write a TOC entry, up to its format-specific last field: the data
+/// offset (custom) or the filename (directory and tar).
+pub(crate) fn write_entry<W: Write>(w: &mut W, entry: &Entry, header: &Header) -> Result<()> {
     let int_size = header.int_size;
     let version = header.version;
 
@@ -1155,7 +1165,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::writer::ArchiveWriter;
+    use crate::writer::{ArchiveWriter, toc_of};
 
     /// Read a whole archive in one pass, as `Dump::load` does.
     fn read_archive<R: Read>(r: &mut R) -> Result<ArchiveData> {
@@ -1165,33 +1175,10 @@ mod tests {
     /// Write a whole archive to `buf`, with the data offsets set.
     fn write_archive(buf: &mut Cursor<Vec<u8>>, archive: &ArchiveData) -> Result<()> {
         let writer = ArchiveWriter::seekable(buf, Format::Custom, &toc_of(archive))?;
-        write_data(writer, archive).map(drop)
+        write_data(writer, archive)
     }
 
-    /// The TOC of `archive`, where an entry has data when the archive has
-    /// data for it.
-    fn toc_of(archive: &ArchiveData) -> ArchiveMetadata {
-        let mut entries = archive.entries.clone();
-        for entry in &mut entries {
-            let id = entry.dump_id;
-            entry.had_dumper = archive.data.contains_key(&id) || archive.blobs.contains_key(&id);
-            entry.data_state = if entry.had_dumper {
-                OffsetState::NotSet
-            } else {
-                OffsetState::NoData
-            };
-        }
-        ArchiveMetadata {
-            header: archive.header.clone(),
-            timestamp: archive.timestamp.clone(),
-            dbname: archive.dbname.clone(),
-            server_version: archive.server_version.clone(),
-            dump_version: archive.dump_version.clone(),
-            entries,
-        }
-    }
-
-    fn write_data<W: Write>(writer: ArchiveWriter<W>, archive: &ArchiveData) -> Result<W> {
+    fn write_data<W: Write>(writer: ArchiveWriter<W>, archive: &ArchiveData) -> Result<()> {
         crate::writer::write_entries(writer, &archive.entries, &archive.data, &archive.blobs)
     }
 
@@ -1688,8 +1675,10 @@ mod tests {
     /// Write `archive` as pg_dump does to a pipe: every TOC offset is
     /// `NotSet`, so a reader must find the data blocks by scanning.
     fn write_unpositioned(archive: &ArchiveData) -> Vec<u8> {
-        let writer = ArchiveWriter::new(Vec::new(), Format::Custom, &toc_of(archive)).unwrap();
-        write_data(writer, archive).unwrap()
+        let mut bytes = Vec::new();
+        let writer = ArchiveWriter::new(&mut bytes, Format::Custom, &toc_of(archive)).unwrap();
+        write_data(writer, archive).unwrap();
+        bytes
     }
 
     /// A BLOBS entry (dump_id 1) followed by a TABLE DATA entry (dump_id 2),

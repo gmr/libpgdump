@@ -5,7 +5,6 @@ use std::path::Path;
 use crate::entry::Entry;
 use crate::error::{Error, Result};
 use crate::format::ArchiveMetadata;
-use crate::format::directory;
 use crate::format::tar;
 use crate::header::Header;
 use crate::sort;
@@ -134,17 +133,16 @@ impl Dump {
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let path = path.as_ref();
         match self.header.format {
-            Format::Directory => directory::write_archive(path, &self.to_archive_data()),
             Format::Tar => tar::write_archive(path, &self.to_archive_data()),
-            _ => self.write_custom(path),
+            format => self.write_streamed(path, format),
         }
     }
 
-    /// Write the custom format through [`ArchiveWriter`], from the data in
-    /// memory, without a copy of it.
-    fn write_custom(&self, path: &Path) -> Result<()> {
+    /// Write through [`ArchiveWriter`], from the data in memory, without a
+    /// copy of it.
+    fn write_streamed(&self, path: &Path, format: Format) -> Result<()> {
         let metadata = self.metadata();
-        let writer = ArchiveWriter::create(path, Format::Custom, &metadata)?;
+        let writer = ArchiveWriter::create(path, format, &metadata)?;
         crate::writer::write_entries(writer, &metadata.entries, &self.data, &self.blobs)?;
         Ok(())
     }
@@ -178,18 +176,7 @@ impl Dump {
     }
 
     fn to_archive_data(&self) -> ArchiveData {
-        let mut metadata = self.metadata();
-
-        // For directory and tar formats, ensure entries have filenames
-        for entry in &mut metadata.entries {
-            if entry.filename.is_none() {
-                if self.data.contains_key(&entry.dump_id) {
-                    entry.filename = Some(format!("{}.dat", entry.dump_id));
-                } else if self.blobs.contains_key(&entry.dump_id) {
-                    entry.filename = Some(format!("blobs_{}.toc", entry.dump_id));
-                }
-            }
-        }
+        let metadata = self.metadata();
 
         ArchiveData {
             header: metadata.header,

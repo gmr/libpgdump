@@ -127,7 +127,7 @@ fn test_stream_skips_unread_data() {
 }
 
 #[test]
-fn test_stream_copy_to_custom_matches_reference() {
+fn test_stream_copy_matches_reference() {
     let Some(expected) = reference() else {
         eprintln!("Skipping: fixture not found. Run `just bootstrap` to generate.");
         return;
@@ -146,18 +146,30 @@ fn test_stream_copy_to_custom_matches_reference() {
         let metadata = open().into_metadata();
 
         // To a pipe, and to an output that can seek, as pg_dump writes.
-        let piped = copy_archive(
+        let mut piped = Vec::new();
+        copy_archive(
             open(),
-            ArchiveWriter::new(Vec::new(), Format::Custom, &metadata).unwrap(),
+            ArchiveWriter::new(&mut piped, Format::Custom, &metadata).unwrap(),
         );
-        let seekable = copy_archive(
+        let mut seekable = Cursor::new(Vec::new());
+        copy_archive(
             open(),
-            ArchiveWriter::seekable(Cursor::new(Vec::new()), Format::Custom, &metadata).unwrap(),
-        )
-        .into_inner();
+            ArchiveWriter::seekable(&mut seekable, Format::Custom, &metadata).unwrap(),
+        );
+        let seekable = seekable.into_inner();
         for bytes in [piped, seekable] {
             let reader = ArchiveReader::from_reader(bytes.as_slice()).unwrap();
             assert!(stream(reader) == expected, "{name} copy differs");
         }
+
+        // To a directory archive.
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        copy_archive(
+            open(),
+            ArchiveWriter::create(&out, Format::Directory, &metadata).unwrap(),
+        );
+        let reader = ArchiveReader::open(&out).unwrap();
+        assert!(stream(reader) == expected, "{name} directory copy differs");
     }
 }
