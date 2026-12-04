@@ -130,7 +130,12 @@ impl<R: Read> TarStream<R> {
             if name == "restore.sql" {
                 continue;
             }
-            if let Some(dump_id) = name.strip_suffix(".dat").and_then(|n| n.parse().ok()) {
+            // Accept only the name that pg_dump writes: `01.dat` is not entry 1.
+            if let Some(dump_id) = name
+                .strip_suffix(".dat")
+                .and_then(|n| n.parse::<i32>().ok())
+                .filter(|id| name == format!("{id}.dat"))
+            {
                 return Ok(Some((BlockType::Data, dump_id)));
             }
             let (dump_id, toc_name) = self.blob_ids.pop_front().ok_or_else(|| unexpected(&name))?;
@@ -671,6 +676,26 @@ mod tests {
         write_archive(tmp.path(), &archive).unwrap();
         let parsed = read_archive(tmp.path()).unwrap();
         assert_eq!(parsed.blobs[&1].len(), 2);
+    }
+
+    #[test]
+    fn test_tar_rejects_noncanonical_data_member_name() {
+        let mut archive = blobs_archive("1.dat");
+        archive.entries[0].desc = ObjectType::TableData;
+        archive.blobs.clear();
+        archive.data.insert(1, b"row\n".to_vec());
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        write_archive(tmp.path(), &archive).unwrap();
+        let mut members = tar_members(&std::fs::read(tmp.path()).unwrap());
+        for (name, _) in &mut members {
+            if name == "1.dat" {
+                *name = "01.dat".to_string();
+            }
+        }
+        let result = ArchiveReader::from_reader(build_tar(&members).as_slice())
+            .unwrap()
+            .read_all();
+        assert!(matches!(result, Err(Error::DataIntegrity(_))));
     }
 
     #[test]
