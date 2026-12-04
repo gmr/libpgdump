@@ -104,7 +104,10 @@ fn test_stream_skips_unread_data() {
         eprintln!("Skipping: fixture not found. Run `just bootstrap` to generate.");
         return;
     };
-    let expected = reference().unwrap();
+    let Some(expected) = reference() else {
+        eprintln!("Skipping: reference fixture not found. Run `just bootstrap` to generate.");
+        return;
+    };
 
     // Read one byte of every table and nothing of the large objects; every
     // entry must still start where it should.
