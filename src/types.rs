@@ -42,7 +42,11 @@ pub struct ArchiveData {
 /// Each variant corresponds to an object type string as stored in the TOC
 /// (e.g. `"TABLE"`, `"INDEX"`, `"TABLE DATA"`).  The `Other` variant holds
 /// unrecognised strings so that round-tripping never loses data.
+///
+/// New PostgreSQL releases add object types, so this enum is
+/// `#[non_exhaustive]`: a `match` on it needs a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ObjectType {
     AccessMethod,
     Acl,
