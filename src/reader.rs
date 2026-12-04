@@ -189,7 +189,7 @@ impl<R: Read> ArchiveReader<R> {
 
         if format == Format::Tar {
             let mut state = TarState::default();
-            let (name, len) = state
+            let (name, _) = state
                 .next_header(&mut input)?
                 .ok_or_else(|| Error::DataIntegrity("empty tar archive".into()))?;
             if name != "toc.dat" {
@@ -197,7 +197,8 @@ impl<R: Read> ArchiveReader<R> {
                     "tar archive starts with '{name}', not toc.dat"
                 )));
             }
-            let mut toc = Vec::with_capacity(len);
+            // Not sized from the header: its size field is untrusted input.
+            let mut toc = Vec::new();
             state.member(&mut input).read_to_end(&mut toc)?;
             let metadata = directory::read_toc_data(&toc, Format::Tar)?;
             state.blob_entries = (0..metadata.entries.len())
