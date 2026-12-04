@@ -28,9 +28,9 @@ pub enum EntryData {
 /// Read a custom format archive from a reader.
 pub fn read_archive<R: Read + Seek>(r: &mut R) -> Result<ArchiveData> {
     let metadata = read_metadata(r)?;
+    let offsets = scan_unpositioned_blocks(r, metadata.header.int_size, &metadata.entries)?;
 
-    // Read data blocks by seeking to each entry's offset
-    let (data, blobs) = read_data_blocks(r, &metadata.header, &metadata.entries)?;
+    let (data, blobs) = read_data_blocks(r, &metadata.header, &metadata.entries, &offsets)?;
 
     Ok(ArchiveData {
         header: metadata.header,
@@ -78,6 +78,8 @@ pub struct CustomReader<R: Read + Seek> {
     server_version: String,
     dump_version: String,
     entries: Vec<Entry>,
+    /// Data block offsets found by scanning, for `NotSet` entries.
+    block_offsets: HashMap<i32, u64>,
 }
 
 impl<R: Read + Seek> CustomReader<R> {
@@ -85,9 +87,13 @@ impl<R: Read + Seek> CustomReader<R> {
     ///
     /// No data blocks are read until explicitly requested via
     /// [`read_entry_data`](Self::read_entry_data) or
-    /// [`read_entry_reader`](Self::read_entry_reader).
+    /// [`read_entry_reader`](Self::read_entry_reader). The exception is an
+    /// archive that pg_dump wrote to a pipe: its TOC has no data offsets, so
+    /// the data blocks are scanned once here to find them.
     pub fn open(mut reader: R) -> Result<Self> {
         let metadata = read_metadata(&mut reader)?;
+        let block_offsets =
+            scan_unpositioned_blocks(&mut reader, metadata.header.int_size, &metadata.entries)?;
 
         Ok(Self {
             reader,
@@ -97,6 +103,7 @@ impl<R: Read + Seek> CustomReader<R> {
             server_version: metadata.server_version,
             dump_version: metadata.dump_version,
             entries: metadata.entries,
+            block_offsets,
         })
     }
 
@@ -132,9 +139,9 @@ impl<R: Read + Seek> CustomReader<R> {
 
     /// Read and decompress an entry's data block into memory.
     ///
-    /// Returns `Ok(None)` if the entry has no data (either `data_state` is not
-    /// `Set` or `had_dumper` is false). Returns an error if `dump_id` is not
-    /// found in the TOC.
+    /// Returns `Ok(None)` if the entry has no data (`had_dumper` is false or
+    /// `data_state` is `NoData`). Returns an error if `dump_id` is not found
+    /// in the TOC.
     pub fn read_entry_data(&mut self, dump_id: i32) -> Result<Option<EntryData>> {
         let block_type = match self.seek_to_data_block(dump_id)? {
             Some(bt) => bt,
@@ -193,11 +200,11 @@ impl<R: Read + Seek> CustomReader<R> {
             .find(|e| e.dump_id == dump_id)
             .ok_or(Error::InvalidDumpId(dump_id))?;
 
-        if entry.data_state != OffsetState::Set || !entry.had_dumper {
+        let Some(offset) = data_block_offset(entry, &self.block_offsets)? else {
             return Ok(None);
-        }
+        };
 
-        self.reader.seek(SeekFrom::Start(entry.offset))?;
+        self.reader.seek(SeekFrom::Start(offset))?;
         read_block_header(&mut self.reader, self.header.int_size, dump_id).map(Some)
     }
 
@@ -206,7 +213,12 @@ impl<R: Read + Seek> CustomReader<R> {
     /// This is equivalent to [`Dump::load`](crate::Dump::load) but allows
     /// inspecting the TOC first before deciding to load everything.
     pub fn into_dump(mut self) -> Result<crate::dump::Dump> {
-        let (data, blobs) = read_data_blocks(&mut self.reader, &self.header, &self.entries)?;
+        let (data, blobs) = read_data_blocks(
+            &mut self.reader,
+            &self.header,
+            &self.entries,
+            &self.block_offsets,
+        )?;
 
         let archive = ArchiveData {
             header: self.header,
@@ -597,9 +609,7 @@ fn read_entry<R: Read>(r: &mut R, header: &Header) -> Result<Entry> {
 /// Read and validate a data block header (block type byte + dump_id).
 /// The reader must already be positioned at the start of the block.
 fn read_block_header<R: Read>(r: &mut R, int_size: u8, expected_dump_id: i32) -> Result<BlockType> {
-    let block_type_byte = read_byte(r)?;
-    let block_type = BlockType::from_byte(block_type_byte)
-        .ok_or_else(|| Error::DataIntegrity(format!("unknown block type: {block_type_byte}")))?;
+    let block_type = parse_block_type(read_byte(r)?)?;
     let block_dump_id = read_int(r, int_size)?;
     if block_dump_id != expected_dump_id {
         return Err(Error::DataIntegrity(format!(
@@ -607,6 +617,11 @@ fn read_block_header<R: Read>(r: &mut R, int_size: u8, expected_dump_id: i32) ->
         )));
     }
     Ok(block_type)
+}
+
+fn parse_block_type(byte: u8) -> Result<BlockType> {
+    BlockType::from_byte(byte)
+        .ok_or_else(|| Error::DataIntegrity(format!("unknown block type: {byte}")))
 }
 
 /// Read all data blocks from the archive, decompressing them.
@@ -618,16 +633,17 @@ fn read_data_blocks<R: Read + Seek>(
     r: &mut R,
     header: &Header,
     entries: &[Entry],
+    block_offsets: &HashMap<i32, u64>,
 ) -> Result<(HashMap<i32, Vec<u8>>, HashMap<i32, Vec<Blob>>)> {
     let mut data_map: HashMap<i32, Vec<u8>> = HashMap::new();
     let mut blob_map: HashMap<i32, Vec<Blob>> = HashMap::new();
 
     for entry in entries {
-        if entry.data_state != OffsetState::Set || !entry.had_dumper {
+        let Some(offset) = data_block_offset(entry, block_offsets)? else {
             continue;
-        }
+        };
 
-        r.seek(SeekFrom::Start(entry.offset))?;
+        r.seek(SeekFrom::Start(offset))?;
         let block_type = read_block_header(r, header.int_size, entry.dump_id)?;
 
         match block_type {
@@ -641,6 +657,74 @@ fn read_data_blocks<R: Read + Seek>(
     }
 
     Ok((data_map, blob_map))
+}
+
+/// Return the offset of an entry's data block, or `None` if it has no data.
+///
+/// `block_offsets` holds the offsets for `NotSet` entries, from
+/// [`scan_unpositioned_blocks`].
+fn data_block_offset(entry: &Entry, block_offsets: &HashMap<i32, u64>) -> Result<Option<u64>> {
+    if !entry.had_dumper {
+        return Ok(None);
+    }
+    match entry.data_state {
+        OffsetState::NoData => Ok(None),
+        OffsetState::Set => Ok(Some(entry.offset)),
+        OffsetState::NotSet => {
+            let offset = block_offsets.get(&entry.dump_id).ok_or_else(|| {
+                Error::DataIntegrity(format!(
+                    "data block for dump_id {} not found in archive",
+                    entry.dump_id
+                ))
+            })?;
+            Ok(Some(*offset))
+        }
+    }
+}
+
+/// Find the data blocks of entries whose TOC offset is `NotSet`.
+///
+/// When pg_dump writes to output it cannot seek (a pipe), it cannot go back
+/// to record offsets. As pg_restore does, read the blocks in order from the
+/// current position, which must be the end of the TOC, and record the offset
+/// of each block by dump_id. Returns an empty map, and reads nothing, when no
+/// entry needs it.
+fn scan_unpositioned_blocks<R: Read + Seek>(
+    r: &mut R,
+    int_size: u8,
+    entries: &[Entry],
+) -> Result<HashMap<i32, u64>> {
+    let mut offsets = HashMap::new();
+    if !entries
+        .iter()
+        .any(|e| e.had_dumper && e.data_state == OffsetState::NotSet)
+    {
+        return Ok(offsets);
+    }
+    loop {
+        let pos = r.stream_position()?;
+        let mut type_byte = [0u8; 1];
+        // read_exact retries Interrupted reads; EOF here ends the data blocks.
+        match r.read_exact(&mut type_byte) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(offsets),
+            result => result?,
+        }
+        let block_type = parse_block_type(type_byte[0])?;
+        offsets.insert(read_int(r, int_size)?, pos);
+        // Read through the chunks instead of seeking past them: a seek
+        // empties a BufReader's buffer, and chunks are small.
+        match block_type {
+            BlockType::Data => {
+                std::io::copy(&mut RawEntryReader::new(r, int_size), &mut std::io::sink())?;
+            }
+            BlockType::Blobs => {
+                // Each blob is an OID and its chunks; OID 0 ends the block.
+                while read_int(r, int_size)? != 0 {
+                    std::io::copy(&mut RawEntryReader::new(r, int_size), &mut std::io::sink())?;
+                }
+            }
+        }
+    }
 }
 
 /// Read blob data from a BLK_BLOBS block.
@@ -1392,5 +1476,79 @@ mod tests {
         assert_eq!(parsed.entries.len(), 1);
         assert_eq!(parsed.entries[0].data_state, OffsetState::Set);
         assert_eq!(parsed.data.get(&1).unwrap(), data_content);
+    }
+
+    /// Write `archive` as pg_dump does to a pipe: every TOC offset is
+    /// `NotSet`, so a reader must find the data blocks by scanning.
+    fn write_unpositioned(archive: &ArchiveData) -> Vec<u8> {
+        let mut full = Cursor::new(Vec::new());
+        write_archive(&mut full, archive).unwrap();
+        // Without data, write_archive keeps each entry's NotSet offset.
+        // Offsets have a fixed width, so the TOC lengths are the same.
+        let mut toc = Cursor::new(Vec::new());
+        let toc_only = ArchiveData {
+            data: HashMap::new(),
+            blobs: HashMap::new(),
+            ..archive.clone()
+        };
+        write_archive(&mut toc, &toc_only).unwrap();
+        let mut bytes = toc.into_inner();
+        let toc_len = bytes.len();
+        bytes.extend_from_slice(&full.into_inner()[toc_len..]);
+        bytes
+    }
+
+    /// A BLOBS entry (dump_id 1) followed by a TABLE DATA entry (dump_id 2),
+    /// so that reading dump_id 2 must skip over the blobs block.
+    fn make_unpositioned_archive() -> ArchiveData {
+        let header = make_test_header_gzip();
+        let mut archive =
+            read_archive(&mut Cursor::new(make_blob_archive(header.clone()))).unwrap();
+        let rows =
+            read_archive(&mut Cursor::new(make_data_archive(header, b"1\tAlice\n"))).unwrap();
+        let mut entry = rows.entries[0].clone();
+        entry.dump_id = 2;
+        archive.entries.push(entry);
+        archive.data.insert(2, rows.data[&1].clone());
+        for entry in &mut archive.entries {
+            entry.data_state = OffsetState::NotSet;
+            entry.offset = 0;
+        }
+        archive
+    }
+
+    #[test]
+    fn test_read_archive_unpositioned_data_blocks() {
+        let bytes = write_unpositioned(&make_unpositioned_archive());
+        let parsed = read_archive(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(parsed.blobs[&1].len(), 2);
+        assert_eq!(parsed.data[&2], b"1\tAlice\n");
+    }
+
+    #[test]
+    fn test_custom_reader_unpositioned_data_blocks() {
+        let bytes = write_unpositioned(&make_unpositioned_archive());
+        let mut reader = CustomReader::open(Cursor::new(bytes)).unwrap();
+        match reader.read_entry_data(2).unwrap() {
+            Some(EntryData::Data(d)) => assert_eq!(d, b"1\tAlice\n"),
+            other => panic!("expected Data, got {other:?}"),
+        }
+        match reader.read_entry_data(1).unwrap() {
+            Some(EntryData::Blobs(b)) => assert_eq!(b.len(), 2),
+            other => panic!("expected Blobs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_unpositioned_entry_without_block_is_error() {
+        let mut archive = make_unpositioned_archive();
+        let mut entry = archive.entries[1].clone();
+        entry.dump_id = 3;
+        archive.entries.push(entry);
+        let bytes = write_unpositioned(&archive);
+        assert!(matches!(
+            read_archive(&mut Cursor::new(bytes)),
+            Err(Error::DataIntegrity(_))
+        ));
     }
 }

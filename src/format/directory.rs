@@ -472,11 +472,16 @@ fn read_data_files(
         } else {
             // Read data file (try with compression extensions)
             let base_name = filename.as_str();
-            if let Some((file_path, file_compression)) = find_data_file(dir, base_name) {
-                let raw = fs::read(&file_path)?;
-                let data = decompress_file_data(&raw, file_compression)?;
-                data_map.insert(entry.dump_id, data);
-            }
+            let (file_path, file_compression) =
+                find_data_file(dir, base_name).ok_or_else(|| {
+                    Error::DataIntegrity(format!(
+                        "data file not found: {base_name} in {}",
+                        dir.display()
+                    ))
+                })?;
+            let raw = fs::read(&file_path)?;
+            let data = decompress_file_data(&raw, file_compression)?;
+            data_map.insert(entry.dump_id, data);
         }
     }
 
@@ -487,7 +492,10 @@ fn read_data_files(
 fn read_blob_toc(dir: &Path, _header: &Header, toc_filename: &str) -> Result<Vec<Blob>> {
     let toc_path = dir.join(toc_filename);
     if !toc_path.exists() {
-        return Ok(Vec::new());
+        return Err(Error::DataIntegrity(format!(
+            "blob TOC file not found: {toc_filename} in {}",
+            dir.display()
+        )));
     }
 
     let file = fs::File::open(&toc_path)?;
@@ -810,6 +818,14 @@ mod tests {
         let parsed = read_archive(tmp.path()).unwrap();
         assert_eq!(parsed.entries.len(), 1);
         assert_eq!(parsed.data.get(&1).unwrap(), data_content);
+
+        // A data file named in toc.dat but missing on disk is an error,
+        // not an entry that silently has no data.
+        fs::remove_file(tmp.path().join("1.dat")).unwrap();
+        assert!(matches!(
+            read_archive(tmp.path()),
+            Err(Error::DataIntegrity(_))
+        ));
     }
 
     #[test]
