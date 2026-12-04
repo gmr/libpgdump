@@ -61,8 +61,12 @@ pub fn read_string<R: Read>(r: &mut R, int_size: u8) -> Result<Option<String>> {
     if len == 0 {
         return Ok(Some(String::new()));
     }
-    let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf)?;
+    // Not sized from len: it is untrusted input, and can be up to 2 GiB.
+    let mut buf = Vec::new();
+    r.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len as usize {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
     Ok(Some(String::from_utf8(buf)?))
 }
 
@@ -196,6 +200,16 @@ mod tests {
             read_string(&mut Cursor::new(&buf), 4).unwrap(),
             Some("hello".to_string())
         );
+    }
+
+    #[test]
+    fn test_read_string_longer_than_input_is_error() {
+        // A length of i32::MAX with 5 bytes of data must fail, not
+        // allocate 2 GiB first.
+        let mut buf = Vec::new();
+        write_int(&mut buf, i32::MAX, 4).unwrap();
+        buf.extend_from_slice(b"hello");
+        assert!(read_string(&mut Cursor::new(&buf), 4).is_err());
     }
 
     #[test]

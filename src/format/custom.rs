@@ -480,7 +480,8 @@ pub fn read_metadata<R: Read>(r: &mut R) -> Result<ArchiveMetadata> {
             "invalid TOC entry count: {toc_count}"
         )));
     }
-    let mut entries = Vec::with_capacity(toc_count as usize);
+    // Not sized from toc_count: it is untrusted input.
+    let mut entries = Vec::new();
     for _ in 0..toc_count {
         entries.push(read_entry(r, &header)?);
     }

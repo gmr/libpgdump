@@ -50,7 +50,8 @@ pub(crate) fn read_toc_data(toc_data: &[u8], format: Format) -> Result<ArchiveMe
         )));
     }
 
-    let mut entries = Vec::with_capacity(toc_count as usize);
+    // Not sized from toc_count: it is untrusted input.
+    let mut entries = Vec::new();
     for _ in 0..toc_count {
         entries.push(read_entry(&mut r, &header)?);
     }
