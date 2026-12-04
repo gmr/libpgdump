@@ -527,11 +527,23 @@ fn write_data_file(path: &Path, header: &Header, data: &[u8]) -> Result<()> {
 ///
 /// The name comes from the archive being read, so it is rejected unless it is a
 /// single plain filename; otherwise it could write outside the output directory.
+/// A name that could also be a data, blob, `toc.dat` or `restore.sql` file is
+/// rejected too, because a reader could not tell the two files apart.
 pub(crate) fn blob_toc_filename(entry: &Entry) -> Result<String> {
     let name = match entry.filename.as_deref() {
         Some(name) if !name.is_empty() => name,
         _ => return Ok(format!("blobs_{}.toc", entry.dump_id)),
     };
+
+    let base = [".gz", ".lz4", ".zst"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .unwrap_or(name);
+    if base.ends_with(".dat") || name == "restore.sql" {
+        return Err(Error::DataIntegrity(format!(
+            "blob TOC filename {name} can collide with another archive file"
+        )));
+    }
 
     let mut components = Path::new(name).components();
     match (components.next(), components.next()) {
@@ -897,7 +909,7 @@ mod tests {
     }
 
     /// A blob TOC filename from the archive must not escape the output
-    /// directory.
+    /// directory or collide with another archive file.
     #[test]
     fn test_blob_toc_filename_rejects_path_traversal() {
         let mut entry = Entry {
@@ -927,7 +939,15 @@ mod tests {
         entry.filename = None;
         assert_eq!(blob_toc_filename(&entry).unwrap(), "blobs_1.toc");
 
-        for name in ["../escape.toc", "/etc/passwd", "sub/blobs.toc"] {
+        for name in [
+            "../escape.toc",
+            "/etc/passwd",
+            "sub/blobs.toc",
+            "blob_300.dat",
+            "300.dat.gz",
+            "toc.dat",
+            "restore.sql",
+        ] {
             entry.filename = Some(name.to_string());
             assert!(
                 blob_toc_filename(&entry).is_err(),

@@ -139,8 +139,7 @@ impl<R: Read> TarStream<R> {
                 Some(_) => None,
                 // The blobs TOC first: it lists the blob members to come.
                 None if is_blobs_toc_for(&name, dump_id, toc_name.as_deref())? => {
-                    let toc = directory::parse_blob_toc(BufReader::new(&mut *self))?;
-                    Some(toc.into_iter().map(|(oid, _)| oid).collect())
+                    Some(read_blob_toc_oids(&mut *self)?.into())
                 }
                 None => return Err(unexpected(&name)),
             };
@@ -192,8 +191,7 @@ impl<R: Read> TarStream<R> {
                 let seen = std::mem::take(&mut open.seen);
                 self.blobs = None;
                 // The blobs TOC at the end must list the blob members read.
-                let toc = directory::parse_blob_toc(BufReader::new(&mut *self))?;
-                if !toc.iter().map(|(oid, _)| *oid).eq(seen) {
+                if read_blob_toc_oids(&mut *self)? != seen {
                     return Err(Error::DataIntegrity(format!(
                         "blobs TOC '{name}' does not list the large objects in the archive"
                     )));
@@ -232,6 +230,23 @@ fn blob_member_oid(name: &str) -> Option<i32> {
         .strip_suffix(".dat")?
         .parse()
         .ok()
+}
+
+/// Read a blobs TOC member and return its OIDs in order. Each line must name
+/// the member `blob_<oid>.dat`, because tar members are not compressed.
+fn read_blob_toc_oids<R: Read>(member: R) -> Result<Vec<i32>> {
+    directory::parse_blob_toc(BufReader::new(member))?
+        .into_iter()
+        .map(|(oid, file)| {
+            if file == format!("blob_{oid}.dat") {
+                Ok(oid)
+            } else {
+                Err(Error::DataIntegrity(format!(
+                    "blobs TOC names '{file}' for large object {oid}"
+                )))
+            }
+        })
+        .collect()
 }
 
 /// Whether `name` is the blobs TOC member of the BLOBS entry `dump_id`:
@@ -625,6 +640,24 @@ mod tests {
         let mut members = tar_members(&std::fs::read(tmp.path()).unwrap());
         // Remove blob_200.dat; the trailing blobs TOC still lists it.
         members.retain(|(name, _)| name != "blob_200.dat");
+        let result = ArchiveReader::from_reader(build_tar(&members).as_slice())
+            .unwrap()
+            .read_all();
+        assert!(matches!(result, Err(Error::DataIntegrity(_))));
+    }
+
+    #[test]
+    fn test_tar_rejects_blobs_toc_with_wrong_filename() {
+        let archive = blobs_archive("blobs_1.toc");
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        write_archive(tmp.path(), &archive).unwrap();
+        let mut members = tar_members(&std::fs::read(tmp.path()).unwrap());
+        // The OIDs agree with the members, but the filename does not.
+        for (name, data) in &mut members {
+            if name == "blobs_1.toc" {
+                *data = b"100 missing.dat\n200 blob_200.dat\n".to_vec();
+            }
+        }
         let result = ArchiveReader::from_reader(build_tar(&members).as_slice())
             .unwrap()
             .read_all();

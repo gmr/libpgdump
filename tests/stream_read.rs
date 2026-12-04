@@ -118,7 +118,8 @@ fn test_stream_skips_unread_data() {
             let mut byte = [0u8; 1];
             let n = data.read(&mut byte).unwrap();
             let want = &expected.tables[&item.entry.dump_id];
-            assert_eq!(&byte[..n], &want[..n.min(want.len())]);
+            assert_eq!(n, want.len().min(1));
+            assert_eq!(&byte[..n], &want[..n]);
         }
         seen += 1;
     }
