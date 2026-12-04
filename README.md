@@ -103,7 +103,7 @@ match libpgdump::load("backup.dump") {
 
 - **Read/write** custom (`-Fc`), directory (`-Fd`), and tar (`-Ft`) archives
 - **Compression**: none, gzip, lz4, and zstd
-- **Archive versions** 1.12.0 through 1.16.0 (PostgreSQL 9.0–18)
+- **Archive versions** 1.12.0 through 1.16.0 (PostgreSQL 9.0–19)
 - **Version-aware parsing**: handles all format variations across versions
 - **60+ object types**: tables, indexes, views, functions, constraints, extensions, etc.
 - **Large object (blob) support**

@@ -74,6 +74,10 @@ mod tests {
             pg_version_to_archive_version(18, 0),
             Some(ArchiveVersion::new(1, 16, 0))
         );
+        assert_eq!(
+            pg_version_to_archive_version(19, 0),
+            Some(ArchiveVersion::new(1, 16, 0))
+        );
     }
 
     #[test]

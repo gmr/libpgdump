@@ -71,6 +71,8 @@ fn trailing_rank(desc: &ObjectType) -> Option<u8> {
         ObjectType::Comment => Some(1),
         ObjectType::SecurityLabel => Some(2),
         ObjectType::Acl => Some(3),
+        // pg_dump 19 writes it after the statistics object and its comment.
+        ObjectType::ExtendedStatisticsData => Some(4),
         _ => None,
     }
 }
@@ -472,7 +474,7 @@ fn find_cycle_edge(unplaced: &[usize], deps: &[Vec<usize>]) -> Option<(usize, us
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ObjectType, OffsetState};
+    use crate::types::{ObjectType, OffsetState, Section};
 
     fn make_entry(
         dump_id: i32,
@@ -775,6 +777,32 @@ mod tests {
         sort_entries(&mut entries);
         let ids: Vec<i32> = entries.iter().map(|e| e.dump_id).collect();
         assert_eq!(ids, vec![1, 4, 5, 2, 3]);
+    }
+
+    #[test]
+    fn test_extended_statistics_data_follows_its_statistics() {
+        // pg_dump 19 writes EXTENDED STATISTICS DATA directly after the
+        // STATISTICS entry it depends on, and after that entry's comment.
+        let ext = ObjectType::from("EXTENDED STATISTICS DATA");
+        assert_eq!(ext.as_str(), "EXTENDED STATISTICS DATA");
+        assert_eq!(ext.section(), Section::PostData);
+        let mut entries = vec![
+            make_entry(1, ObjectType::Table, Some("app"), Some("t"), vec![]),
+            make_entry(2, ObjectType::Statistics, Some("app"), Some("s1"), vec![1]),
+            make_entry(3, ObjectType::Statistics, Some("app"), Some("s2"), vec![1]),
+            make_entry(4, ext.clone(), Some("app"), Some("s1"), vec![2]),
+            make_entry(
+                5,
+                ObjectType::Comment,
+                Some("app"),
+                Some("STATISTICS s1"),
+                vec![2],
+            ),
+            make_entry(6, ext, Some("app"), Some("s2"), vec![3]),
+        ];
+        sort_entries(&mut entries);
+        let ids: Vec<i32> = entries.iter().map(|e| e.dump_id).collect();
+        assert_eq!(ids, vec![1, 2, 5, 4, 3, 6]);
     }
 
     #[test]
