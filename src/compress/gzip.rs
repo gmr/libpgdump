@@ -48,3 +48,10 @@ impl<W: Write> super::Compressor<W> for GzipCompressor<W> {
         self.inner.finish()
     }
 }
+
+/// The gzip framing that the directory format uses.
+impl<W: Write> super::Compressor<W> for flate2::write::GzEncoder<W> {
+    fn finish(self: Box<Self>) -> std::io::Result<W> {
+        (*self).finish()
+    }
+}

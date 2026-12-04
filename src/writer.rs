@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use crate::entry::Entry;
 use crate::error::{Error, Result};
 use crate::format::ArchiveMetadata;
-use crate::format::custom::{CustomBlobs, CustomData, CustomWriter, OffsetPatch};
+use crate::format::custom::{CustomWriter, OffsetPatch};
+use crate::format::directory::DirectoryWriter;
 use crate::types::{Blob, Format, ObjectType};
 
 /// Writes an archive one entry at a time.
@@ -53,15 +54,36 @@ use crate::types::{Blob, Format, ObjectType};
 /// # Ok::<(), libpgdump::Error>(())
 /// ```
 pub struct ArchiveWriter<W: Write = File> {
-    inner: CustomWriter<BufWriter<W>>,
+    sink: Sink<W>,
+    /// Sets the data offsets in a custom archive's TOC, when the output can
+    /// seek.
+    set_offsets: Option<SetOffsets<W>>,
+    /// For [`create`](ArchiveWriter::create): the temporary file to rename.
+    tmp: Option<TmpFile>,
     /// What each TOC entry still expects.
     toc: BTreeMap<i32, Expect>,
     /// The entry whose data writer is not finished yet.
     open: Option<i32>,
-    /// Sets the data offsets in the TOC, when the output can seek.
-    set_offsets: Option<SetOffsets<W>>,
-    /// For [`create`](ArchiveWriter::create): the temporary file to rename.
-    tmp: Option<TmpFile>,
+}
+
+/// The format-specific part of the writer.
+enum Sink<W: Write> {
+    Custom(CustomWriter<BufWriter<W>>),
+    Directory(DirectoryWriter),
+}
+
+/// The data of one entry, in a format-specific writer.
+pub(crate) trait DataSink: Write {
+    /// End the entry's data.
+    fn finish(self: Box<Self>) -> Result<()>;
+}
+
+/// The large objects of one entry, in a format-specific writer.
+pub(crate) trait BlobSink {
+    /// Write one large object. `oid` is not 0.
+    fn add(&mut self, oid: i32, data: &mut dyn Read) -> Result<()>;
+    /// End the entry's large objects.
+    fn finish(self: Box<Self>) -> Result<()>;
 }
 
 /// What a TOC entry expects from the writer.
@@ -81,7 +103,7 @@ type SetOffsets<W> = fn(&mut W, &[OffsetPatch]) -> std::io::Result<()>;
 /// Write the data, usually COPY text, then call
 /// [`finish`](DataWriter::finish).
 pub struct DataWriter<'a> {
-    data: CustomData<'a>,
+    data: Box<dyn DataSink + 'a>,
     open: &'a mut Option<i32>,
     /// A write failed, so the output can hold part of a chunk.
     failed: bool,
@@ -134,7 +156,7 @@ fn failed_error(dump_id: Option<i32>) -> Error {
 ///
 /// Add each large object, then call [`finish`](BlobWriter::finish).
 pub struct BlobWriter<'a> {
-    blobs: CustomBlobs<'a>,
+    blobs: Box<dyn BlobSink + 'a>,
     open: &'a mut Option<i32>,
     /// A large object was not written completely.
     failed: bool,
@@ -149,9 +171,13 @@ impl BlobWriter<'_> {
         if self.failed {
             return Err(failed_error(*self.open));
         }
+        if oid == 0 {
+            return Err(Error::DataIntegrity(
+                "large object OID 0 is not valid".into(),
+            ));
+        }
         let result = self.blobs.add(oid, data);
-        // OID 0 is rejected before anything is written.
-        self.failed = result.is_err() && oid != 0;
+        self.failed = result.is_err();
         result
     }
 
@@ -167,18 +193,26 @@ impl BlobWriter<'_> {
 }
 
 impl ArchiveWriter<File> {
-    /// Create an archive file at `path`, and write its header and TOC.
+    /// Create an archive at `path`, and write its header and TOC.
     ///
-    /// The archive is written to a temporary file, which
+    /// A custom archive is written to a temporary file, which
     /// [`finish`](ArchiveWriter::finish) renames to `path`. If the writer is
     /// dropped before `finish` completes, the temporary file is removed and
     /// `path` does not change.
+    ///
+    /// A directory archive is written into the directory `path`, which is
+    /// made when it does not exist. Each entry's data goes into its own
+    /// file, and `finish` writes `toc.dat`.
     pub fn create<P: AsRef<Path>>(
         path: P,
         format: Format,
         metadata: &ArchiveMetadata,
     ) -> Result<Self> {
         let path = path.as_ref();
+        if format == Format::Directory {
+            let sink = Sink::Directory(DirectoryWriter::create(path, metadata, Format::Directory)?);
+            return Ok(Self::with_sink(sink, metadata));
+        }
         // Add ".tmp" to the full file name, so that the temporary path is
         // never the same as `path`, also when `path` ends in ".tmp".
         let mut tmp_name = path.as_os_str().to_owned();
@@ -194,32 +228,47 @@ impl ArchiveWriter<File> {
         writer.tmp = Some(tmp);
         Ok(writer)
     }
+
+    /// Write the files of a tar archive into the directory `dir`, for the
+    /// tar writer to put together.
+    pub(crate) fn tar_files(dir: &Path, metadata: &ArchiveMetadata) -> Result<Self> {
+        let sink = Sink::Directory(DirectoryWriter::create(dir, metadata, Format::Tar)?);
+        Ok(Self::with_sink(sink, metadata))
+    }
 }
 
 impl<W: Write + Seek> ArchiveWriter<W> {
-    /// Write an archive to `out`, which can seek. As pg_dump does for a
-    /// file, [`finish`](ArchiveWriter::finish) goes back to set each data
+    /// Write a custom archive to `out`, which can seek. As pg_dump does for
+    /// a file, [`finish`](ArchiveWriter::finish) goes back to set each data
     /// offset in the TOC, so that readers can seek to the data.
     pub fn seekable(mut out: W, format: Format, metadata: &ArchiveMetadata) -> Result<Self> {
         let start = out.stream_position()?;
-        let mut writer = Self::open(out, start, format, metadata)?;
-        writer.set_offsets = Some(set_offsets::<W>);
+        let mut writer = Self::custom(out, start, format, metadata)?;
+        writer.set_offsets = Some(set_offsets_at::<W>);
         Ok(writer)
     }
 }
 
 impl<W: Write> ArchiveWriter<W> {
-    /// Write an archive to `out`, for example a pipe, and write its header
-    /// and TOC. As pg_dump does when it writes to a pipe, the TOC has no
-    /// data offsets, so readers must read the data in order.
+    /// Write a custom archive to `out`, for example a pipe, and write its
+    /// header and TOC. As pg_dump does when it writes to a pipe, the TOC has
+    /// no data offsets, so readers must read the data in order.
+    ///
+    /// A directory archive is not a single stream; use
+    /// [`create`](ArchiveWriter::create) for it.
     pub fn new(out: W, format: Format, metadata: &ArchiveMetadata) -> Result<Self> {
-        Self::open(out, 0, format, metadata)
+        Self::custom(out, 0, format, metadata)
     }
 
-    fn open(out: W, start: u64, format: Format, metadata: &ArchiveMetadata) -> Result<Self> {
+    fn custom(out: W, start: u64, format: Format, metadata: &ArchiveMetadata) -> Result<Self> {
         if format != Format::Custom {
             return Err(Error::UnsupportedFormat(format as u8));
         }
+        let sink = Sink::Custom(CustomWriter::new(BufWriter::new(out), start, metadata)?);
+        Ok(Self::with_sink(sink, metadata))
+    }
+
+    fn with_sink(sink: Sink<W>, metadata: &ArchiveMetadata) -> Self {
         let toc = (metadata.entries.iter())
             .map(|e| {
                 let expect = match (e.has_data(), e.desc == ObjectType::Blobs) {
@@ -230,20 +279,24 @@ impl<W: Write> ArchiveWriter<W> {
                 (e.dump_id, expect)
             })
             .collect();
-        Ok(Self {
-            inner: CustomWriter::new(BufWriter::new(out), start, metadata)?,
-            toc,
-            open: None,
+        Self {
+            sink,
             set_offsets: None,
             tmp: None,
-        })
+            toc,
+            open: None,
+        }
     }
 
     /// Start the data of the TABLE DATA (or similar) entry `dump_id`.
     pub fn table_data(&mut self, dump_id: i32) -> Result<DataWriter<'_>> {
         self.start(dump_id, Expect::Table)?;
+        let data: Box<dyn DataSink> = match &mut self.sink {
+            Sink::Custom(writer) => Box::new(writer.table_data(dump_id)?),
+            Sink::Directory(writer) => Box::new(writer.table_data(dump_id)?),
+        };
         Ok(DataWriter {
-            data: self.inner.table_data(dump_id)?,
+            data,
             open: &mut self.open,
             failed: false,
         })
@@ -252,8 +305,12 @@ impl<W: Write> ArchiveWriter<W> {
     /// Start the large objects of the BLOBS entry `dump_id`.
     pub fn blobs(&mut self, dump_id: i32) -> Result<BlobWriter<'_>> {
         self.start(dump_id, Expect::Blobs)?;
+        let blobs: Box<dyn BlobSink> = match &mut self.sink {
+            Sink::Custom(writer) => Box::new(writer.blobs(dump_id)?),
+            Sink::Directory(writer) => Box::new(writer.blobs(dump_id)?),
+        };
         Ok(BlobWriter {
-            blobs: self.inner.blobs(dump_id)?,
+            blobs,
             open: &mut self.open,
             failed: false,
         })
@@ -290,11 +347,11 @@ impl<W: Write> ArchiveWriter<W> {
         }
     }
 
-    /// End the archive, and return the output.
+    /// End the archive.
     ///
     /// This is an error when an entry that the TOC says has data did not
     /// get it, or when the last data writer was not finished.
-    pub fn finish(self) -> Result<W> {
+    pub fn finish(self) -> Result<()> {
         self.check_finished()?;
         if let Some((id, _)) =
             (self.toc.iter()).find(|(_, e)| matches!(e, Expect::Table | Expect::Blobs))
@@ -303,15 +360,21 @@ impl<W: Write> ArchiveWriter<W> {
                 "no data was written for dump_id {id}"
             )));
         }
-        let (out, offsets) = self.inner.finish()?;
-        let mut out = out.into_inner().map_err(|e| Error::Io(e.into_error()))?;
-        if let Some(set_offsets) = self.set_offsets {
-            set_offsets(&mut out, &offsets)?;
+        match self.sink {
+            Sink::Custom(writer) => {
+                let (out, offsets) = writer.finish()?;
+                let mut out = out.into_inner().map_err(|e| Error::Io(e.into_error()))?;
+                if let Some(set_offsets) = self.set_offsets {
+                    set_offsets(&mut out, &offsets)?;
+                }
+                out.flush()?;
+            }
+            Sink::Directory(writer) => writer.finish()?,
         }
         if let Some(tmp) = self.tmp {
             tmp.commit()?;
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -322,7 +385,7 @@ pub(crate) fn write_entries<W: Write>(
     entries: &[Entry],
     data: &HashMap<i32, Vec<u8>>,
     blobs: &HashMap<i32, Vec<Blob>>,
-) -> Result<W> {
+) -> Result<()> {
     for entry in entries {
         if let Some(list) = blobs.get(&entry.dump_id) {
             let mut out = writer.blobs(entry.dump_id)?;
@@ -339,8 +402,32 @@ pub(crate) fn write_entries<W: Write>(
     writer.finish()
 }
 
+#[cfg(test)]
+/// The TOC of `archive`, where an entry has data when the archive has
+/// data for it.
+pub(crate) fn toc_of(archive: &crate::types::ArchiveData) -> ArchiveMetadata {
+    let mut entries = archive.entries.clone();
+    for entry in &mut entries {
+        let id = entry.dump_id;
+        entry.had_dumper = archive.data.contains_key(&id) || archive.blobs.contains_key(&id);
+        entry.data_state = if entry.had_dumper {
+            crate::types::OffsetState::NotSet
+        } else {
+            crate::types::OffsetState::NoData
+        };
+    }
+    ArchiveMetadata {
+        header: archive.header.clone(),
+        timestamp: archive.timestamp.clone(),
+        dbname: archive.dbname.clone(),
+        server_version: archive.server_version.clone(),
+        dump_version: archive.dump_version.clone(),
+        entries,
+    }
+}
+
 /// Write each offset at its position, then go back to the end.
-fn set_offsets<W: Write + Seek>(out: &mut W, offsets: &[OffsetPatch]) -> std::io::Result<()> {
+fn set_offsets_at<W: Write + Seek>(out: &mut W, offsets: &[OffsetPatch]) -> std::io::Result<()> {
     for (pos, bytes) in offsets {
         out.seek(SeekFrom::Start(*pos))?;
         out.write_all(bytes)?;
@@ -448,7 +535,7 @@ mod tests {
         // An entry with data that did not get it.
         let mut w = writer(&toc);
         w.table_data(table).unwrap().finish().unwrap();
-        assert!(is_integrity(w.finish().map(drop)));
+        assert!(is_integrity(w.finish()));
     }
 
     #[test]
@@ -464,10 +551,10 @@ mod tests {
             out.finish().unwrap();
             w.finish().unwrap()
         };
-        let piped =
-            write(ArchiveWriter::new(Cursor::new(Vec::new()), Format::Custom, &toc).unwrap());
-        let seekable =
-            write(ArchiveWriter::seekable(Cursor::new(Vec::new()), Format::Custom, &toc).unwrap());
+        let mut piped = Cursor::new(Vec::new());
+        write(ArchiveWriter::new(&mut piped, Format::Custom, &toc).unwrap());
+        let mut seekable = Cursor::new(Vec::new());
+        write(ArchiveWriter::seekable(&mut seekable, Format::Custom, &toc).unwrap());
 
         for (bytes, state) in [
             (piped.into_inner(), crate::types::OffsetState::NotSet),
@@ -492,13 +579,14 @@ mod tests {
     fn test_custom_reader_reads_blobs_after_an_empty_lz4_blob() {
         let (mut toc, table, blobs, _) = toc();
         toc.header.compression = crate::types::CompressionAlgorithm::Lz4;
-        let mut w = ArchiveWriter::seekable(Cursor::new(Vec::new()), Format::Custom, &toc).unwrap();
+        let mut bytes = Cursor::new(Vec::new());
+        let mut w = ArchiveWriter::seekable(&mut bytes, Format::Custom, &toc).unwrap();
         w.table_data(table).unwrap().finish().unwrap();
         let mut out = w.blobs(blobs).unwrap();
         out.add(100, &mut &b""[..]).unwrap();
         out.add(200, &mut &b"two"[..]).unwrap();
         out.finish().unwrap();
-        let mut bytes = w.finish().unwrap();
+        w.finish().unwrap();
         bytes.set_position(0);
 
         let mut reader = crate::format::custom::CustomReader::open(bytes).unwrap();

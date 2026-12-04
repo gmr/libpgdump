@@ -212,3 +212,21 @@ fn test_pg_restore_reads_streamed_custom() {
     );
     assert_readable(&path);
 }
+
+/// A directory archive written one entry at a time must restore, from a
+/// tar source (whose TOC stores `<dump_id>.dat` for its BLOBS entry).
+#[test]
+fn test_pg_restore_reads_streamed_directory() {
+    let Some(source) = bootstrap_fixture("dump.tar") else {
+        return;
+    };
+    let reader = ArchiveReader::open(&source).unwrap();
+    let metadata = reader.metadata().clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streamed");
+    copy_archive(
+        reader,
+        ArchiveWriter::create(&path, Format::Directory, &metadata).unwrap(),
+    );
+    assert_readable(&path);
+}

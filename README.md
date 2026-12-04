@@ -115,10 +115,11 @@ while let Some(mut item) = reader.next_data().unwrap() {
 
 Data that you do not read is skipped.
 
-`ArchiveWriter` writes a custom archive the same way: the TOC first, then
-each entry's data as it comes. `ArchiveWriter::create` writes a file and sets
-the data offsets at the end. `ArchiveWriter::new` writes to any `Write`, such
-as stdout, without data offsets, as `pg_dump -Fc` does to a pipe.
+`ArchiveWriter` writes an archive the same way, one entry at a time.
+`ArchiveWriter::create` writes a custom archive file, and sets the data
+offsets at the end, or a directory archive. `ArchiveWriter::new` writes a
+custom archive to any `Write`, such as stdout, without data offsets, as
+`pg_dump -Fc` does to a pipe.
 
 ```rust
 use std::io::Write;
