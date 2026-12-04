@@ -42,7 +42,9 @@ pub struct ArchiveData {
 /// Each variant corresponds to an object type string as stored in the TOC
 /// (e.g. `"TABLE"`, `"INDEX"`, `"TABLE DATA"`).  The `Other` variant holds
 /// unrecognised strings so that round-tripping never loses data.
+/// New PostgreSQL releases add object types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ObjectType {
     AccessMethod,
     Acl,
@@ -63,6 +65,7 @@ pub enum ObjectType {
     Domain,
     Encoding,
     EventTrigger,
+    ExtendedStatisticsData,
     Extension,
     FkConstraint,
     ForeignDataWrapper,
@@ -185,6 +188,7 @@ impl ObjectType {
             | Self::Rule
             | Self::Statistics
             | Self::StatisticsData
+            | Self::ExtendedStatisticsData
             | Self::SubscriptionTable
             | Self::TableAttach
             | Self::Trigger => Section::PostData,
@@ -248,7 +252,7 @@ impl ObjectType {
             Self::CheckConstraint | Self::Constraint => 32,
             Self::Index => 33,
             Self::IndexAttach => 34,
-            Self::Statistics => 35,
+            Self::Statistics | Self::ExtendedStatisticsData => 35,
             Self::Rule => 36,
             Self::Trigger => 37,
             Self::FkConstraint => 38,
@@ -342,6 +346,7 @@ impl ObjectType {
             Self::ShellType => "SHELL TYPE",
             Self::Statistics => "STATISTICS",
             Self::StatisticsData => "STATISTICS DATA",
+            Self::ExtendedStatisticsData => "EXTENDED STATISTICS DATA",
             Self::StdStrings => "STDSTRINGS",
             Self::Subscription => "SUBSCRIPTION",
             Self::SubscriptionTable => "SUBSCRIPTION TABLE",
@@ -428,6 +433,7 @@ impl ObjectType {
             "SHELL TYPE" => Self::ShellType,
             "STATISTICS" => Self::Statistics,
             "STATISTICS DATA" => Self::StatisticsData,
+            "EXTENDED STATISTICS DATA" => Self::ExtendedStatisticsData,
             "STDSTRINGS" => Self::StdStrings,
             "SUBSCRIPTION" => Self::Subscription,
             "SUBSCRIPTION TABLE" => Self::SubscriptionTable,
