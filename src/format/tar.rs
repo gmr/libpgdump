@@ -335,7 +335,13 @@ impl<W: Write> TarWriter<W> {
             &mut self.scratch.get_mut().take(size),
         )?;
         self.scratch.rewind()?;
-        self.scratch.get_mut().set_len(0)?;
+        if self.scratch.get_ref().is_rolled() {
+            // A large member moved the spool to disk. Start a new spool, so
+            // that the next members stay in memory again.
+            self.scratch = BufWriter::new(SpooledTempFile::new(IN_MEMORY));
+        } else {
+            self.scratch.get_mut().set_len(0)?;
+        }
         Ok(())
     }
 
@@ -603,6 +609,63 @@ mod tests {
         assert_eq!(metadata.header.format, Format::Tar);
         assert_eq!(metadata.entries.len(), 1);
         assert_eq!(metadata.entries[0].tag.as_deref(), Some("users"));
+    }
+
+    #[test]
+    fn test_tar_round_trip_small_member_after_large_member() {
+        let mut archive = ArchiveData {
+            header: make_test_header(),
+            timestamp: Timestamp {
+                second: 0,
+                minute: 0,
+                hour: 0,
+                day: 1,
+                month: 0,
+                year: 125,
+                is_dst: 0,
+            },
+            dbname: "testdb".to_string(),
+            server_version: "17.0".to_string(),
+            dump_version: "pg_dump (PostgreSQL) 17.0".to_string(),
+            entries: vec![],
+            data: HashMap::new(),
+            blobs: HashMap::new(),
+        };
+        for dump_id in [1, 2] {
+            archive.entries.push(Entry {
+                dump_id,
+                had_dumper: true,
+                table_oid: "16384".to_string(),
+                oid: "0".to_string(),
+                tag: Some(format!("t{dump_id}")),
+                desc: ObjectType::TableData,
+                section: Section::Data,
+                defn: None,
+                drop_stmt: None,
+                copy_stmt: Some(format!("COPY public.t{dump_id} (a) FROM stdin;\n")),
+                namespace: Some("public".to_string()),
+                tablespace: None,
+                tableam: None,
+                relkind: None,
+                owner: Some("postgres".to_string()),
+                with_oids: false,
+                dependencies: vec![],
+                data_state: OffsetState::NotSet,
+                offset: 0,
+                filename: Some(format!("{dump_id}.dat")),
+            });
+        }
+        // The first member rolls the spool over to disk.
+        let large = vec![b'x'; IN_MEMORY + 1];
+        archive.data.insert(1, large.clone());
+        archive.data.insert(2, b"small\n".to_vec());
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        write_archive(tmp.path(), &archive).unwrap();
+
+        let parsed = read_archive(tmp.path()).unwrap();
+        assert_eq!(parsed.data.get(&1).unwrap(), &large);
+        assert_eq!(parsed.data.get(&2).unwrap(), b"small\n");
     }
 
     #[test]
