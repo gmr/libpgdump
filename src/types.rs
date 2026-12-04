@@ -42,9 +42,7 @@ pub struct ArchiveData {
 /// Each variant corresponds to an object type string as stored in the TOC
 /// (e.g. `"TABLE"`, `"INDEX"`, `"TABLE DATA"`).  The `Other` variant holds
 /// unrecognised strings so that round-tripping never loses data.
-///
-/// New PostgreSQL releases add object types, so this enum is
-/// `#[non_exhaustive]`: a `match` on it needs a wildcard arm.
+/// New PostgreSQL releases add object types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ObjectType {
@@ -254,8 +252,6 @@ impl ObjectType {
             Self::CheckConstraint | Self::Constraint => 32,
             Self::Index => 33,
             Self::IndexAttach => 34,
-            // pg_dump 19 writes extended statistics data with the statistics
-            // object; sort.rs makes it trail that entry.
             Self::Statistics | Self::ExtendedStatisticsData => 35,
             Self::Rule => 36,
             Self::Trigger => 37,

@@ -65,13 +65,13 @@ struct SortKey {
 /// an object that sorts on its own key.
 ///
 /// pg_dump emits an object, then its comment, then its security label, then
-/// its ACL.
+/// its ACL. pg_dump 19 writes a statistics object's EXTENDED STATISTICS DATA
+/// after its comment.
 fn trailing_rank(desc: &ObjectType) -> Option<u8> {
     match desc {
         ObjectType::Comment => Some(1),
         ObjectType::SecurityLabel => Some(2),
         ObjectType::Acl => Some(3),
-        // pg_dump 19 writes it after the statistics object and its comment.
         ObjectType::ExtendedStatisticsData => Some(4),
         _ => None,
     }
