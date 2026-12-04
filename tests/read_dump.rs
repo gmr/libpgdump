@@ -255,3 +255,39 @@ fn test_read_table_data_directory() {
         );
     }
 }
+
+#[test]
+fn test_load_piped_custom() {
+    let Some(path) = fixture_path("dump.piped") else {
+        eprintln!("Skipping: fixture not found. Run `just bootstrap` to generate.");
+        return;
+    };
+    let dump = libpgdump::load(&path).expect("failed to load piped dump");
+
+    let with_data: Vec<_> = dump.entries().iter().filter(|e| e.had_dumper).collect();
+    assert!(!with_data.is_empty(), "dump should have entries with data");
+    for entry in &with_data {
+        // pg_dump cannot record offsets when it writes to a pipe.
+        assert_eq!(entry.data_state, libpgdump::OffsetState::NotSet);
+        if entry.desc != libpgdump::ObjectType::Blobs {
+            assert!(
+                dump.entry_data(entry.dump_id).is_some(),
+                "no data loaded for dump_id {}",
+                entry.dump_id
+            );
+        }
+    }
+
+    // Saving writes real offsets, and the data survives a reload.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let out = tmp.path().join("resaved.dump");
+    dump.save(&out).expect("failed to save");
+    let reloaded = libpgdump::load(&out).expect("failed to reload");
+    for entry in &with_data {
+        assert_eq!(
+            reloaded.entry_data(entry.dump_id),
+            dump.entry_data(entry.dump_id)
+        );
+    }
+    assert_eq!(reloaded.blobs(), dump.blobs());
+}
