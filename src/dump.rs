@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::BufWriter;
 use std::path::Path;
 
 use crate::entry::Entry;
@@ -38,19 +38,7 @@ impl Dump {
     /// - File starting with `PGDMP` → custom format (`-Fc`)
     /// - File with ustar header → tar format (`-Ft`)
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
-        let archive = match detect_file_format(path)? {
-            Format::Tar => tar::read_archive(path)?,
-            Format::Directory => directory::read_archive(path)?,
-            Format::Custom => {
-                let file = File::open(path)?;
-                let mut reader = BufReader::new(file);
-                custom::read_archive(&mut reader)?
-            }
-            Format::Files => unreachable!(),
-            Format::Null => unreachable!(),
-            Format::Unknown => unreachable!(),
-        };
+        let archive = crate::reader::ArchiveReader::open(path)?.read_all()?;
         Ok(Self::from_archive_data(archive))
     }
 
@@ -489,22 +477,24 @@ pub fn detect_file_format(path: &Path) -> Result<Format> {
     }
     use std::io::Read;
 
-    let mut file = File::open(path)?;
-    let mut buf = [0u8; 265];
-    let n = file.read(&mut buf)?;
+    let mut buf = Vec::with_capacity(265);
+    File::open(path)?.take(265).read_to_end(&mut buf)?;
+    Ok(format_from_magic(&buf))
+}
 
-    if n >= 5 && &buf[..5] == b"PGDMP" {
-        return Ok(Format::Custom);
+/// Detect the format from the first bytes of a file.
+pub(crate) fn format_from_magic(buf: &[u8]) -> Format {
+    if buf.starts_with(b"PGDMP") {
+        return Format::Custom;
     }
-    if n >= 263 && &buf[257..263] == b"ustar\0" {
-        return Ok(Format::Tar);
+    if buf.len() >= 263 && &buf[257..263] == b"ustar\0" {
+        return Format::Tar;
     }
     // GNU tar variant
-    if n >= 265 && &buf[257..265] == b"ustar  \0" {
-        return Ok(Format::Tar);
+    if buf.len() >= 265 && &buf[257..265] == b"ustar  \0" {
+        return Format::Tar;
     }
-
-    Ok(Format::Custom) // default fallback
+    Format::Custom // default fallback
 }
 
 fn now_timestamp() -> Timestamp {

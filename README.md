@@ -86,6 +86,35 @@ for entry in dump.entries() {
 }
 ```
 
+### Stream large archives
+
+`Dump::load` holds all of an archive's data in memory. `ArchiveReader` reads
+the data one entry at a time, in the order it is stored, so memory use stays
+small for archives of any size. Custom and tar archives can also be read from
+a pipe or stdin with `ArchiveReader::from_reader`.
+
+```rust
+use std::io;
+use libpgdump::{ArchiveReader, DataKind};
+
+let mut reader = ArchiveReader::open("backup.dump").unwrap();
+while let Some(mut item) = reader.next_data().unwrap() {
+    match &mut item.kind {
+        DataKind::Table(data) => {
+            // Decompressed COPY text for item.entry
+            io::copy(data, &mut io::stdout()).unwrap();
+        }
+        DataKind::Blobs(blobs) => {
+            while let Some((oid, mut data)) = blobs.next_blob().unwrap() {
+                io::copy(&mut data, &mut io::sink()).unwrap();
+            }
+        }
+    }
+}
+```
+
+Data that you do not read is skipped.
+
 ### Error handling
 
 ```rust

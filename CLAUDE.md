@@ -23,9 +23,11 @@ just bootstrap            # generate test fixtures (requires Docker)
 
 The public API is `Dump::load(path)` / `Dump::save(path)` in `src/dump.rs`. `load()` auto-detects format from file type (directory) or magic bytes (`PGDMP` = custom, `ustar` = tar).
 
+`ArchiveReader` in `src/reader.rs` reads any format's data in a single pass, one entry at a time, from a path or (custom and tar) from any `Read`. `Dump::load()` is built on it: it reads every entry into memory and checks that each entry the TOC says has data got it. `CustomReader` is the random-access reader for seekable custom archives.
+
 ### Format readers/writers
 
-Each format has its own `read_archive` / `write_archive` in `src/format/`:
+Each format has its own TOC reader (`read_metadata`) and `write_archive` in `src/format/`:
 - `custom.rs` — Custom format (Fc), binary stream with TOC + data blocks
 - `directory.rs` — Directory format (Fd), `toc.dat` file + per-entry `.dat` files
 - `tar.rs` — Tar format (Ft), standard tar archive with `toc.dat` + data files

@@ -6,6 +6,7 @@ pub mod error;
 pub mod format;
 pub mod header;
 pub mod io;
+pub mod reader;
 mod sort;
 pub mod types;
 pub mod version;
@@ -15,10 +16,12 @@ use std::path::Path;
 pub use dump::Dump;
 pub use entry::Entry;
 pub use error::{Error, Result};
+pub use format::ArchiveMetadata;
 pub use format::custom::{
     CompressedEntryReader, CustomReader, EntryData, EntryReader, RawEntryReader,
 };
 pub use header::Header;
+pub use reader::{ArchiveReader, BlobReader, DataItem, DataKind, DataReader};
 pub use types::{
     ArchiveData, Blob, BlockType, CompressionAlgorithm, Format, ObjectType, OffsetState, Section,
     Timestamp,

@@ -7,49 +7,9 @@ use crate::format::directory;
 use crate::header::Header;
 use crate::types::{ArchiveData, CompressionAlgorithm, Format};
 
-const TAR_BLOCK_SIZE: usize = 512;
+pub(crate) const TAR_BLOCK_SIZE: usize = 512;
 
 /// Read a tar format archive from the given path.
-pub fn read_archive(path: &Path) -> Result<ArchiveData> {
-    let tar_data = std::fs::read(path)?;
-    let members = parse_tar(&tar_data)?;
-
-    // Extract toc.dat into a temporary directory structure and reuse
-    // the directory format reader logic by writing members to a temp dir.
-    let tmp = tempfile::TempDir::new().map_err(Error::Io)?;
-
-    for member in &members {
-        // Skip restore.sql — it's for human use only
-        if member.name == "restore.sql" {
-            continue;
-        }
-        // Reject paths that could escape the temp directory
-        let member_path = std::path::Path::new(&member.name);
-        let mut components = member_path.components();
-        match (components.next(), components.next()) {
-            (Some(std::path::Component::Normal(_)), None) => {}
-            _ => {
-                return Err(Error::DataIntegrity(format!(
-                    "unsupported tar member path '{}'",
-                    member.name
-                )));
-            }
-        }
-        let file_path = tmp.path().join(member_path);
-        std::fs::write(&file_path, &member.data)?;
-    }
-
-    let mut archive = directory::read_archive(tmp.path())?;
-
-    // Fix format to Tar
-    archive.header = Header {
-        format: Format::Tar,
-        ..archive.header
-    };
-
-    Ok(archive)
-}
-
 /// Read the archive header and TOC of a tar archive without loading data.
 ///
 /// pg_dump writes `toc.dat` as the first member, so this seeks past the data
@@ -162,66 +122,15 @@ pub fn write_archive(path: &Path, archive: &ArchiveData) -> Result<()> {
 
 // -- Tar parsing --
 
-struct TarMember {
-    name: String,
-    data: Vec<u8>,
-}
-
-/// Parse a tar archive into its member files.
-fn parse_tar(data: &[u8]) -> Result<Vec<TarMember>> {
-    let mut members = Vec::new();
-    let mut pos = 0;
-
-    while pos + TAR_BLOCK_SIZE <= data.len() {
-        let header = &data[pos..pos + TAR_BLOCK_SIZE];
-
-        // Two consecutive null blocks = end of archive
-        if header.iter().all(|&b| b == 0) {
-            break;
-        }
-
-        let name = parse_tar_name(header);
-        if name.is_empty() {
-            break;
-        }
-
-        let size = parse_tar_size(header)?;
-        pos += TAR_BLOCK_SIZE;
-
-        if pos + size > data.len() {
-            return Err(Error::DataIntegrity(format!(
-                "tar member '{}' extends past end of archive (size={}, pos={}, archive_len={})",
-                name,
-                size,
-                pos,
-                data.len()
-            )));
-        }
-
-        let file_data = data[pos..pos + size].to_vec();
-        members.push(TarMember {
-            name,
-            data: file_data,
-        });
-
-        // Advance past data + padding to next 512-byte boundary
-        pos += size;
-        let padding = (TAR_BLOCK_SIZE - (size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
-        pos += padding;
-    }
-
-    Ok(members)
-}
-
 /// Extract the filename from a tar header.
-fn parse_tar_name(header: &[u8]) -> String {
+pub(crate) fn parse_tar_name(header: &[u8]) -> String {
     let raw = &header[..100];
     let end = raw.iter().position(|&b| b == 0).unwrap_or(100);
     String::from_utf8_lossy(&raw[..end]).to_string()
 }
 
 /// Extract the file size from a tar header (octal ASCII at offset 124, 12 bytes).
-fn parse_tar_size(header: &[u8]) -> Result<usize> {
+pub(crate) fn parse_tar_size(header: &[u8]) -> Result<usize> {
     let raw = &header[124..136];
     let s = std::str::from_utf8(raw)
         .map_err(|_| Error::DataIntegrity("invalid tar size field".to_string()))?;
@@ -313,6 +222,13 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::reader::ArchiveReader;
+
+    /// Read a whole archive, as `Dump::load` does.
+    fn read_archive(path: &Path) -> Result<ArchiveData> {
+        ArchiveReader::open(path)?.read_all()
+    }
+
     use crate::entry::Entry;
     use crate::types::{Blob, ObjectType, OffsetState, Section, Timestamp};
     use crate::version::ArchiveVersion;

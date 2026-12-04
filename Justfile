@@ -135,6 +135,7 @@ bootstrap:
     docker_exec /usr/bin/pg_dump -Fc -U postgres -f /data/dump.no-data -d postgres --compress=0 -s
     docker_exec /usr/bin/pg_dump -Fc -U postgres -f /data/dump.data-only -d postgres --compress=0 -a
     docker_exec /usr/bin/pg_dump -Fc -U postgres -f /data/dump.inserts -d postgres --compress=0 --inserts
+    docker_exec /usr/bin/pg_dump -Ft -U postgres -f /data/dump.tar -d postgres
     # A pipe is not seekable, so pg_dump writes the TOC without data offsets
     docker_exec bash -o pipefail -c '/usr/bin/pg_dump -Fc -U postgres -d postgres --compress=0 | cat > /data/dump.piped'
     # pg_dump 16 added lz4 and zstd; older servers skip these fixtures.
@@ -172,6 +173,7 @@ fixtures:
     docker_exec /usr/bin/pg_dump -Fc -U postgres -f /data/dump.no-data -d postgres --compress=0 -s
     docker_exec /usr/bin/pg_dump -Fc -U postgres -f /data/dump.data-only -d postgres --compress=0 -a
     docker_exec /usr/bin/pg_dump -Fc -U postgres -f /data/dump.inserts -d postgres --compress=0 --inserts
+    docker_exec /usr/bin/pg_dump -Ft -U postgres -f /data/dump.tar -d postgres
     # A pipe is not seekable, so pg_dump writes the TOC without data offsets
     docker_exec bash -o pipefail -c '/usr/bin/pg_dump -Fc -U postgres -d postgres --compress=0 | cat > /data/dump.piped'
     # pg_dump 16 added lz4 and zstd; older servers skip these fixtures.

@@ -25,25 +25,6 @@ pub enum EntryData {
     Blobs(Vec<Blob>),
 }
 
-/// Read a custom format archive from a reader.
-pub fn read_archive<R: Read + Seek>(r: &mut R) -> Result<ArchiveData> {
-    let metadata = read_metadata(r)?;
-    let offsets = scan_unpositioned_blocks(r, metadata.header.int_size, &metadata.entries)?;
-
-    let (data, blobs) = read_data_blocks(r, &metadata.header, &metadata.entries, &offsets)?;
-
-    Ok(ArchiveData {
-        header: metadata.header,
-        timestamp: metadata.timestamp,
-        dbname: metadata.dbname,
-        server_version: metadata.server_version,
-        dump_version: metadata.dump_version,
-        entries: metadata.entries,
-        data,
-        blobs,
-    })
-}
-
 /// A lazy reader for custom format (`-Fc`) PostgreSQL dump archives.
 ///
 /// Parses the header and TOC entries on construction, but defers reading
@@ -311,15 +292,14 @@ impl<R: Read> Read for CompressedEntryReader<'_, R> {
 pub struct RawEntryReader<'a, R: Read> {
     reader: &'a mut R,
     int_size: u8,
-    done: bool,
-    chunk_remaining: usize,
+    state: ChunkState,
 }
 
 impl<R: Read> std::fmt::Debug for RawEntryReader<'_, R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EntryReader")
-            .field("done", &self.done)
-            .field("chunk_remaining", &self.chunk_remaining)
+            .field("done", &self.state.done)
+            .field("chunk_remaining", &self.state.remaining)
             .finish()
     }
 }
@@ -329,8 +309,7 @@ impl<R: Read> RawEntryReader<'_, R> {
         RawEntryReader {
             reader,
             int_size,
-            done: false,
-            chunk_remaining: 0,
+            state: ChunkState::default(),
         }
     }
 
@@ -339,58 +318,74 @@ impl<R: Read> RawEntryReader<'_, R> {
     /// If no chunk is currently active, this reads the next chunk header so
     /// callers can size their output buffer before calling `read`.
     pub fn remaining_bytes_in_chunk(&mut self) -> std::io::Result<usize> {
-        if self.chunk_remaining == 0 {
-            self.fill_chunk_header()?;
+        if self.state.remaining == 0 {
+            self.state.next_chunk(self.reader, self.int_size)?;
         }
-        Ok(self.chunk_remaining)
+        Ok(self.state.remaining)
     }
+}
 
-    /// Read the next chunk size from the archive stream.
-    fn fill_chunk_header(&mut self) -> std::result::Result<(), std::io::Error> {
+impl<R: Read> Read for RawEntryReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.state.read(self.reader, self.int_size, buf)
+    }
+}
+
+/// Where a reader is within one sequence of length-prefixed chunks.
+///
+/// It is kept apart from the reader, so that a caller can stop reading in
+/// the middle of a sequence and later skip the rest of it.
+#[derive(Debug, Default)]
+pub(crate) struct ChunkState {
+    /// Bytes left in the current chunk.
+    remaining: usize,
+    /// The zero-length terminator has been read.
+    pub(crate) done: bool,
+}
+
+impl ChunkState {
+    /// Read the next chunk's length. A length of 0 ends the sequence.
+    fn next_chunk<R: Read + ?Sized>(&mut self, r: &mut R, int_size: u8) -> std::io::Result<()> {
         if self.done {
             return Ok(());
         }
-
-        let chunk_size = read_int(self.reader, self.int_size).map_err(std::io::Error::other)?;
-
-        if chunk_size == 0 {
-            self.done = true;
-            self.chunk_remaining = 0;
-            return Ok(());
-        }
+        let chunk_size = read_int(r, int_size).map_err(std::io::Error::other)?;
         if chunk_size < 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("negative chunk size: {chunk_size}"),
             ));
         }
-
-        self.chunk_remaining = chunk_size as usize;
+        self.done = chunk_size == 0;
+        self.remaining = chunk_size as usize;
         Ok(())
     }
-}
 
-impl<R: Read> Read for RawEntryReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    /// Read chunk bytes from `r`; returns 0 after the terminator.
+    pub(crate) fn read<R: Read + ?Sized>(
+        &mut self,
+        r: &mut R,
+        int_size: u8,
+        buf: &mut [u8],
+    ) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.chunk_remaining == 0 {
-            self.fill_chunk_header()?;
+        if self.remaining == 0 {
+            self.next_chunk(r, int_size)?;
         }
-        if self.chunk_remaining == 0 {
+        if self.remaining == 0 {
             return Ok(0);
         }
-
-        let to_copy = self.chunk_remaining.min(buf.len());
-        self.reader.read_exact(&mut buf[..to_copy])?;
-        self.chunk_remaining -= to_copy;
+        let to_copy = self.remaining.min(buf.len());
+        r.read_exact(&mut buf[..to_copy])?;
+        self.remaining -= to_copy;
         Ok(to_copy)
     }
 }
 
 /// Read the header, timestamp, metadata strings, and all TOC entries.
-/// Shared by `read_archive` (eager) and `CustomReader::open` (lazy).
+/// Shared by `ArchiveReader` and `CustomReader`.
 pub fn read_metadata<R: Read>(r: &mut R) -> Result<ArchiveMetadata> {
     let header = read_header(r)?;
     let int_size = header.int_size;
@@ -619,7 +614,7 @@ fn read_block_header<R: Read>(r: &mut R, int_size: u8, expected_dump_id: i32) ->
     Ok(block_type)
 }
 
-fn parse_block_type(byte: u8) -> Result<BlockType> {
+pub(crate) fn parse_block_type(byte: u8) -> Result<BlockType> {
     BlockType::from_byte(byte)
         .ok_or_else(|| Error::DataIntegrity(format!("unknown block type: {byte}")))
 }
@@ -988,6 +983,11 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    /// Read a whole archive in one pass, as `Dump::load` does.
+    fn read_archive<R: Read>(r: &mut R) -> Result<ArchiveData> {
+        crate::reader::ArchiveReader::from_reader(r)?.read_all()
+    }
 
     fn make_test_header() -> Header {
         Header {
@@ -1550,5 +1550,36 @@ mod tests {
             read_archive(&mut Cursor::new(bytes)),
             Err(Error::DataIntegrity(_))
         ));
+    }
+
+    #[test]
+    fn test_archive_reader_skips_the_rest_of_a_blobs_block() {
+        use crate::reader::{ArchiveReader, DataKind};
+        let bytes = write_unpositioned(&make_unpositioned_archive());
+        let mut reader = ArchiveReader::from_reader(Cursor::new(bytes)).unwrap();
+        {
+            // Read one byte of the first large object, then stop.
+            let item = reader.next_data().unwrap().unwrap();
+            assert_eq!(item.entry.dump_id, 1);
+            let DataKind::Blobs(mut blobs) = item.kind else {
+                panic!("expected blobs");
+            };
+            let (oid, mut data) = blobs.next_blob().unwrap().unwrap();
+            assert_eq!(oid, 100);
+            let mut byte = [0u8; 1];
+            data.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"b");
+        }
+        {
+            let item = reader.next_data().unwrap().unwrap();
+            assert_eq!(item.entry.dump_id, 2);
+            let DataKind::Table(mut data) = item.kind else {
+                panic!("expected table data");
+            };
+            let mut rows = Vec::new();
+            data.read_to_end(&mut rows).unwrap();
+            assert_eq!(rows, b"1\tAlice\n");
+        }
+        assert!(reader.next_data().unwrap().is_none());
     }
 }

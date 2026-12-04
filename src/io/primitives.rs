@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::types::{OffsetState, Timestamp};
 
 /// Read a single byte.
-pub fn read_byte<R: Read>(r: &mut R) -> Result<u8> {
+pub fn read_byte<R: Read + ?Sized>(r: &mut R) -> Result<u8> {
     let mut buf = [0u8; 1];
     r.read_exact(&mut buf)?;
     Ok(buf[0])
@@ -19,7 +19,7 @@ pub fn write_byte<W: Write>(w: &mut W, byte: u8) -> Result<()> {
 /// Read a pg_dump integer.
 ///
 /// Format: 1 sign byte (0=positive, 1=negative) + `int_size` magnitude bytes (LSB first).
-pub fn read_int<R: Read>(r: &mut R, int_size: u8) -> Result<i32> {
+pub fn read_int<R: Read + ?Sized>(r: &mut R, int_size: u8) -> Result<i32> {
     let sign = read_byte(r)?;
     let mut val: u32 = 0;
     for i in 0..int_size {
