@@ -10,6 +10,7 @@ pub mod reader;
 mod sort;
 pub mod types;
 pub mod version;
+pub mod writer;
 
 use std::path::Path;
 
@@ -27,6 +28,7 @@ pub use types::{
     Timestamp,
 };
 pub use version::ArchiveVersion;
+pub use writer::{ArchiveWriter, BlobWriter, DataWriter};
 
 /// Load a PostgreSQL custom format dump file.
 pub fn load<P: AsRef<Path>>(path: P) -> Result<Dump> {

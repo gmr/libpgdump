@@ -18,16 +18,14 @@ impl<R: Read> Read for ZstdDecompressor<'_, R> {
     }
 }
 
-/// Zstd compressor that finalizes the frame on drop.
 pub struct ZstdCompressor<'a, W: Write> {
-    inner: zstd::stream::AutoFinishEncoder<'a, W>,
+    inner: zstd::Encoder<'a, W>,
 }
 
-impl<'a, W: Write> ZstdCompressor<'a, W> {
+impl<W: Write> ZstdCompressor<'_, W> {
     pub fn new(writer: W) -> std::io::Result<Self> {
-        let encoder = zstd::Encoder::new(writer, zstd::DEFAULT_COMPRESSION_LEVEL)?;
         Ok(Self {
-            inner: encoder.auto_finish(),
+            inner: zstd::Encoder::new(writer, zstd::DEFAULT_COMPRESSION_LEVEL)?,
         })
     }
 }
@@ -39,5 +37,11 @@ impl<W: Write> Write for ZstdCompressor<'_, W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
+    }
+}
+
+impl<W: Write> super::Compressor<W> for ZstdCompressor<'_, W> {
+    fn finish(self: Box<Self>) -> std::io::Result<W> {
+        self.inner.finish()
     }
 }

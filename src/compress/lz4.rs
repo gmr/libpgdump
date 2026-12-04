@@ -21,27 +21,29 @@ impl<R: Read> Read for Lz4Decompressor<R> {
 }
 
 pub struct Lz4Compressor<W: Write> {
-    inner: Option<FrameEncoder<W>>,
+    inner: FrameEncoder<W>,
 }
 
 impl<W: Write> Lz4Compressor<W> {
     pub fn new(writer: W) -> Self {
         Self {
-            inner: Some(FrameEncoder::new(writer)),
+            inner: FrameEncoder::new(writer),
         }
     }
 }
 
 impl<W: Write> Write for Lz4Compressor<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.as_mut().unwrap().write(buf)
+        self.inner.write(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        // Finalize the LZ4 frame, writing the frame footer.
-        if let Some(encoder) = self.inner.take() {
-            encoder.finish()?;
-        }
-        Ok(())
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> super::Compressor<W> for Lz4Compressor<W> {
+    fn finish(self: Box<Self>) -> std::io::Result<W> {
+        self.inner.finish().map_err(std::io::Error::other)
     }
 }

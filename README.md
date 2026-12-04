@@ -115,6 +115,41 @@ while let Some(mut item) = reader.next_data().unwrap() {
 
 Data that you do not read is skipped.
 
+`ArchiveWriter` writes a custom archive the same way: the TOC first, then
+each entry's data as it comes. `ArchiveWriter::create` writes a file and sets
+the data offsets at the end. `ArchiveWriter::new` writes to any `Write`, such
+as stdout, without data offsets, as `pg_dump -Fc` does to a pipe.
+
+```rust
+use std::io::Write;
+use libpgdump::{ArchiveReader, ArchiveWriter, DataKind, Format};
+
+// Recompress or convert an archive without loading it into memory.
+let mut reader = ArchiveReader::open("backup.tar").unwrap();
+let mut writer =
+    ArchiveWriter::create("backup.dump", Format::Custom, reader.metadata()).unwrap();
+while let Some(item) = reader.next_data().unwrap() {
+    match item.kind {
+        DataKind::Table(mut data) => {
+            let mut out = writer.table_data(item.entry.dump_id).unwrap();
+            std::io::copy(&mut data, &mut out).unwrap();
+            out.finish().unwrap();
+        }
+        DataKind::Blobs(mut blobs) => {
+            let mut out = writer.blobs(item.entry.dump_id).unwrap();
+            while let Some((oid, mut data)) = blobs.next_blob().unwrap() {
+                out.add(oid, &mut data).unwrap();
+            }
+            out.finish().unwrap();
+        }
+    }
+}
+writer.finish().unwrap();
+```
+
+Write the data of each entry that the TOC says has data
+(`Entry::has_data`), and of no other entry.
+
 ### Error handling
 
 ```rust

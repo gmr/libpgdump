@@ -11,7 +11,7 @@ pub fn read_byte<R: Read + ?Sized>(r: &mut R) -> Result<u8> {
 }
 
 /// Write a single byte.
-pub fn write_byte<W: Write>(w: &mut W, byte: u8) -> Result<()> {
+pub fn write_byte<W: Write + ?Sized>(w: &mut W, byte: u8) -> Result<()> {
     w.write_all(&[byte])?;
     Ok(())
 }
@@ -37,7 +37,7 @@ pub fn read_int<R: Read + ?Sized>(r: &mut R, int_size: u8) -> Result<i32> {
 /// Write a pg_dump integer.
 ///
 /// Format: 1 sign byte (0=positive, 1=negative) + `int_size` magnitude bytes (LSB first).
-pub fn write_int<W: Write>(w: &mut W, value: i32, int_size: u8) -> Result<()> {
+pub fn write_int<W: Write + ?Sized>(w: &mut W, value: i32, int_size: u8) -> Result<()> {
     let sign: u8 = if value < 0 { 1 } else { 0 };
     write_byte(w, sign)?;
     let magnitude = value.unsigned_abs();

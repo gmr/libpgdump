@@ -512,7 +512,7 @@ fn write_data_file(path: &Path, header: &Header, data: &[u8]) -> Result<()> {
         _ => {
             let mut comp = compress::compressor(header.compression, &mut writer)?;
             comp.write_all(data)?;
-            comp.flush()?;
+            comp.finish()?;
         }
     }
 

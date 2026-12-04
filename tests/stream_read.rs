@@ -5,13 +5,13 @@
 //! data offset and so does not share the streaming code path.
 
 mod common;
-use common::fixture_path;
+use common::{copy_archive, fixture_path};
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Cursor, Read};
 
-use libpgdump::{ArchiveReader, CustomReader, DataKind, EntryData};
+use libpgdump::{ArchiveReader, ArchiveWriter, CustomReader, DataKind, EntryData, Format};
 
 type Blobs = Vec<(i32, Vec<u8>)>;
 
@@ -124,4 +124,40 @@ fn test_stream_skips_unread_data() {
         seen += 1;
     }
     assert_eq!(seen, expected.tables.len() + expected.blobs.len());
+}
+
+#[test]
+fn test_stream_copy_to_custom_matches_reference() {
+    let Some(expected) = reference() else {
+        eprintln!("Skipping: fixture not found. Run `just bootstrap` to generate.");
+        return;
+    };
+    for name in [
+        "dump.compressed",
+        "dump.zstd",
+        "dump.directory-lz4",
+        "dump.tar",
+    ] {
+        let Some(path) = fixture_path(name) else {
+            eprintln!("Skipping {name}: fixture not found.");
+            continue;
+        };
+        let open = || ArchiveReader::open(&path).unwrap();
+        let metadata = open().into_metadata();
+
+        // To a pipe, and to an output that can seek, as pg_dump writes.
+        let piped = copy_archive(
+            open(),
+            ArchiveWriter::new(Vec::new(), Format::Custom, &metadata).unwrap(),
+        );
+        let seekable = copy_archive(
+            open(),
+            ArchiveWriter::seekable(Cursor::new(Vec::new()), Format::Custom, &metadata).unwrap(),
+        )
+        .into_inner();
+        for bytes in [piped, seekable] {
+            let reader = ArchiveReader::from_reader(bytes.as_slice()).unwrap();
+            assert!(stream(reader) == expected, "{name} copy differs");
+        }
+    }
 }

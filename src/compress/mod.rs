@@ -23,11 +23,18 @@ pub fn decompressor<'a, R: Read + 'a>(
     }
 }
 
+/// A compressing writer. `flush` flushes; only `finish` ends the
+/// compressed stream.
+pub trait Compressor<W>: Write {
+    /// Write the end of the compressed stream, and return the inner writer.
+    fn finish(self: Box<Self>) -> std::io::Result<W>;
+}
+
 /// Create a compressing writer wrapping the given writer.
 pub fn compressor<'a, W: Write + 'a>(
     alg: CompressionAlgorithm,
     writer: W,
-) -> Result<Box<dyn Write + 'a>> {
+) -> Result<Box<dyn Compressor<W> + 'a>> {
     match alg {
         CompressionAlgorithm::None => Ok(Box::new(none::NoneCompressor::new(writer))),
         CompressionAlgorithm::Gzip => Ok(Box::new(gzip::GzipCompressor::new(writer))),

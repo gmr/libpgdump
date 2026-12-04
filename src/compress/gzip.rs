@@ -22,27 +22,29 @@ impl<R: Read> Read for GzipDecompressor<R> {
 }
 
 pub struct GzipCompressor<W: Write> {
-    inner: Option<ZlibEncoder<W>>,
+    inner: ZlibEncoder<W>,
 }
 
 impl<W: Write> GzipCompressor<W> {
     pub fn new(writer: W) -> Self {
         Self {
-            inner: Some(ZlibEncoder::new(writer, flate2::Compression::default())),
+            inner: ZlibEncoder::new(writer, flate2::Compression::default()),
         }
     }
 }
 
 impl<W: Write> Write for GzipCompressor<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.as_mut().unwrap().write(buf)
+        self.inner.write(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        // Finalize the zlib stream, writing the trailer and checksum.
-        if let Some(encoder) = self.inner.take() {
-            encoder.finish()?;
-        }
-        Ok(())
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> super::Compressor<W> for GzipCompressor<W> {
+    fn finish(self: Box<Self>) -> std::io::Result<W> {
+        self.inner.finish()
     }
 }

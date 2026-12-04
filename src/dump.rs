@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 
 use crate::entry::Entry;
 use crate::error::{Error, Result};
-use crate::format::custom;
+use crate::format::ArchiveMetadata;
 use crate::format::directory;
 use crate::format::tar;
 use crate::header::Header;
@@ -14,6 +13,7 @@ use crate::types::{
     ArchiveData, Blob, CompressionAlgorithm, Format, ObjectType, OffsetState, Timestamp,
 };
 use crate::version::{self, ArchiveVersion};
+use crate::writer::ArchiveWriter;
 
 /// A PostgreSQL dump archive.
 #[derive(Debug)]
@@ -133,34 +133,36 @@ impl Dump {
     /// For directory format (`-Fd`), writes directly to the directory.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let path = path.as_ref();
-        let archive = self.to_archive_data();
+        match self.header.format {
+            Format::Directory => directory::write_archive(path, &self.to_archive_data()),
+            Format::Tar => tar::write_archive(path, &self.to_archive_data()),
+            _ => self.write_custom(path),
+        }
+    }
 
-        if self.header.format == Format::Directory {
-            directory::write_archive(path, &archive)
-        } else if self.header.format == Format::Tar {
-            tar::write_archive(path, &archive)
-        } else {
-            let tmp_path = path.with_extension("tmp");
-            let result = (|| {
-                let file = File::create(&tmp_path)?;
-                let mut writer = BufWriter::new(file);
-                custom::write_archive(&mut writer, &archive)?;
-                writer
-                    .into_inner()
-                    .map_err(|e| Error::Io(e.into_error()))?
-                    .sync_all()?;
-                Ok(())
-            })();
-            match result {
-                Ok(()) => {
-                    std::fs::rename(&tmp_path, path)?;
-                    Ok(())
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    Err(e)
-                }
-            }
+    /// Write the custom format through [`ArchiveWriter`], from the data in
+    /// memory, without a copy of it.
+    fn write_custom(&self, path: &Path) -> Result<()> {
+        let metadata = self.metadata();
+        let writer = ArchiveWriter::create(path, Format::Custom, &metadata)?;
+        crate::writer::write_entries(writer, &metadata.entries, &self.data, &self.blobs)?;
+        Ok(())
+    }
+
+    /// The header and TOC to save, sorted when the order is not already
+    /// authoritative.
+    fn metadata(&self) -> ArchiveMetadata {
+        let mut entries = self.entries.clone();
+        if self.sort_on_save {
+            sort::sort_entries(&mut entries);
+        }
+        ArchiveMetadata {
+            header: self.header.clone(),
+            timestamp: self.timestamp.clone(),
+            dbname: self.dbname.clone(),
+            server_version: self.server_version.clone(),
+            dump_version: self.dump_version.clone(),
+            entries,
         }
     }
 
@@ -176,33 +178,26 @@ impl Dump {
     }
 
     fn to_archive_data(&self) -> ArchiveData {
-        let mut entries = self.entries.clone();
-
-        // Sort entries using weighted topological sort (matching pg_dump)
-        if self.sort_on_save {
-            sort::sort_entries(&mut entries);
-        }
+        let mut metadata = self.metadata();
 
         // For directory and tar formats, ensure entries have filenames
-        if self.header.format == Format::Directory || self.header.format == Format::Tar {
-            for entry in &mut entries {
-                if entry.filename.is_none() {
-                    if self.data.contains_key(&entry.dump_id) {
-                        entry.filename = Some(format!("{}.dat", entry.dump_id));
-                    } else if self.blobs.contains_key(&entry.dump_id) {
-                        entry.filename = Some(format!("blobs_{}.toc", entry.dump_id));
-                    }
+        for entry in &mut metadata.entries {
+            if entry.filename.is_none() {
+                if self.data.contains_key(&entry.dump_id) {
+                    entry.filename = Some(format!("{}.dat", entry.dump_id));
+                } else if self.blobs.contains_key(&entry.dump_id) {
+                    entry.filename = Some(format!("blobs_{}.toc", entry.dump_id));
                 }
             }
         }
 
         ArchiveData {
-            header: self.header.clone(),
-            timestamp: self.timestamp.clone(),
-            dbname: self.dbname.clone(),
-            server_version: self.server_version.clone(),
-            dump_version: self.dump_version.clone(),
-            entries,
+            header: metadata.header,
+            timestamp: metadata.timestamp,
+            dbname: metadata.dbname,
+            server_version: metadata.server_version,
+            dump_version: metadata.dump_version,
+            entries: metadata.entries,
             data: self.data.clone(),
             blobs: self.blobs.clone(),
         }
