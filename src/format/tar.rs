@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
@@ -5,54 +6,233 @@ use crate::error::{Error, Result};
 use crate::format::ArchiveMetadata;
 use crate::format::directory;
 use crate::header::Header;
-use crate::types::{ArchiveData, CompressionAlgorithm, Format};
+use crate::types::{ArchiveData, BlockType, CompressionAlgorithm, Format, ObjectType};
 
 pub(crate) const TAR_BLOCK_SIZE: usize = 512;
 
-/// Read a tar format archive from the given path.
 /// Read the archive header and TOC of a tar archive without loading data.
 ///
-/// pg_dump writes `toc.dat` as the first member, so this seeks past the data
-/// members instead of buffering the whole archive.
+/// pg_dump writes `toc.dat` as the first member, so only that member is read.
 pub fn read_metadata(path: &Path) -> Result<ArchiveMetadata> {
-    let mut reader = BufReader::new(std::fs::File::open(path)?);
-    let mut header = [0u8; TAR_BLOCK_SIZE];
+    Ok(open_stream(BufReader::new(std::fs::File::open(path)?))?.0)
+}
 
-    loop {
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(err) => return Err(Error::Io(err)),
+/// The data members of a tar archive, read in one pass.
+///
+/// pg_dump writes `toc.dat`, then a member for each entry with data in TOC
+/// order, then `restore.sql`. A table's data is `<dump_id>.dat`. A BLOBS
+/// entry is a `blob_<oid>.dat` member per large object, then
+/// `blobs_<dump_id>.toc` (`blobs.toc` before PostgreSQL 17). libpgdump 2.x
+/// wrote the blobs TOC member before the blob members, so that order is
+/// also accepted.
+///
+/// [`Read`] gives the data of the current member. Data that is not read is
+/// skipped.
+pub(crate) struct TarStream<R> {
+    input: R,
+    /// Unread bytes of the current member's data.
+    remaining: u64,
+    /// Padding after the current member's data.
+    padding: u64,
+    /// The dump_ids of the BLOBS entries whose members are not read yet.
+    blob_ids: VecDeque<i32>,
+    blobs: Option<OpenBlobs>,
+}
+
+/// The members of the BLOBS entry that is being read.
+struct OpenBlobs {
+    dump_id: i32,
+    /// The OID of a blob member whose header is read already.
+    first: Option<i32>,
+    /// The OIDs still to come, when the blobs TOC came first.
+    expected: Option<VecDeque<i32>>,
+}
+
+/// Read the TOC from `toc.dat`, which must be the first member, and return
+/// it with a stream at the first data member.
+pub(crate) fn open_stream<R: Read>(input: R) -> Result<(ArchiveMetadata, TarStream<R>)> {
+    let mut stream = TarStream {
+        input,
+        remaining: 0,
+        padding: 0,
+        blob_ids: VecDeque::new(),
+        blobs: None,
+    };
+    match stream.next_header()? {
+        Some(name) if name == "toc.dat" => {}
+        Some(name) => {
+            return Err(Error::DataIntegrity(format!(
+                "tar archive starts with '{name}', not toc.dat"
+            )));
         }
+        None => return Err(Error::DataIntegrity("empty tar archive".into())),
+    }
+    // Not sized from the header: its size field is untrusted input.
+    let mut toc = Vec::new();
+    stream.read_to_end(&mut toc)?;
+    let metadata = directory::read_toc_data(&toc, Format::Tar)?;
+    stream.blob_ids = metadata
+        .entries
+        .iter()
+        .filter(|e| e.has_data() && e.desc == ObjectType::Blobs)
+        .map(|e| e.dump_id)
+        .collect();
+    Ok((metadata, stream))
+}
 
-        // Two consecutive null blocks = end of archive
+impl<R: Read> TarStream<R> {
+    /// Skip the rest of the current member and read the next header.
+    /// Returns the member name, or `None` at the end of the archive.
+    fn next_header(&mut self) -> Result<Option<String>> {
+        let skip = self.remaining + self.padding;
+        std::io::copy(&mut (&mut self.input).take(skip), &mut std::io::sink())?;
+        self.remaining = 0;
+        self.padding = 0;
+
+        let mut header = [0u8; TAR_BLOCK_SIZE];
+        let mut filled = 0;
+        while filled < header.len() {
+            match self.input.read(&mut header[filled..]) {
+                Ok(0) if filled == 0 => return Ok(None),
+                Ok(0) => return Err(Error::DataIntegrity("truncated tar header".into())),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // A zero block marks the end of the archive.
         if header.iter().all(|&b| b == 0) {
-            break;
+            return Ok(None);
         }
-
-        let name = parse_tar_name(&header);
-        if name.is_empty() {
-            break;
-        }
-
         let size = parse_tar_size(&header)?;
-        if name == "toc.dat" {
-            let mut toc_data = vec![0u8; size];
-            reader.read_exact(&mut toc_data)?;
-            return directory::read_toc_data(&toc_data, Format::Tar);
-        }
-
-        // Skip the data and its padding to the next 512-byte boundary
-        let padding = (TAR_BLOCK_SIZE - (size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
-        let skip = i64::try_from(size + padding)
-            .map_err(|_| Error::DataIntegrity(format!("tar member '{name}' is too large")))?;
-        reader.seek_relative(skip)?;
+        self.remaining = size as u64;
+        self.padding = padding(size) as u64;
+        Ok(Some(parse_tar_name(&header)))
     }
 
-    Err(Error::InvalidHeader(format!(
-        "toc.dat not found in {}",
-        path.display()
-    )))
+    /// Skip the rest of the current entry's members, then start the next
+    /// entry. Returns its kind and dump_id, or `None` at the end.
+    pub(crate) fn next_block(&mut self) -> Result<Option<(BlockType, i32)>> {
+        while self.next_blob()?.is_some() {}
+        loop {
+            let Some(name) = self.next_header()? else {
+                return Ok(None);
+            };
+            if name == "restore.sql" {
+                continue;
+            }
+            if let Some(dump_id) = name.strip_suffix(".dat").and_then(|n| n.parse().ok()) {
+                return Ok(Some((BlockType::Data, dump_id)));
+            }
+            let dump_id = self.blob_ids.pop_front().ok_or_else(|| unexpected(&name))?;
+            let first = blob_member_oid(&name);
+            let expected = match first {
+                Some(_) => None,
+                // The blobs TOC first: it lists the blob members to come.
+                None if is_blobs_toc_for(&name, dump_id)? => {
+                    let toc = directory::parse_blob_toc(BufReader::new(&mut *self))?;
+                    Some(toc.into_iter().map(|(oid, _)| oid).collect())
+                }
+                None => return Err(unexpected(&name)),
+            };
+            self.blobs = Some(OpenBlobs {
+                dump_id,
+                first,
+                expected,
+            });
+            return Ok(Some((BlockType::Blobs, dump_id)));
+        }
+    }
+
+    /// Skip the rest of the current blob, then start the next blob of the
+    /// current BLOBS entry. Returns its OID, or `None` after the last one.
+    pub(crate) fn next_blob(&mut self) -> Result<Option<i32>> {
+        let Some(open) = &mut self.blobs else {
+            return Ok(None);
+        };
+        if let Some(oid) = open.first.take() {
+            return Ok(Some(oid));
+        }
+        let dump_id = open.dump_id;
+        let want = match &mut open.expected {
+            Some(oids) => match oids.pop_front() {
+                Some(oid) => Some(oid),
+                None => {
+                    self.blobs = None;
+                    return Ok(None);
+                }
+            },
+            None => None,
+        };
+        let name = self
+            .next_header()?
+            .ok_or_else(|| Error::DataIntegrity("tar archive ends inside large objects".into()))?;
+        match (blob_member_oid(&name), want) {
+            (Some(oid), Some(want)) if oid != want => Err(Error::DataIntegrity(format!(
+                "tar member '{name}' is not the large object its blobs TOC lists next"
+            ))),
+            (Some(oid), _) => Ok(Some(oid)),
+            (None, None) if is_blobs_toc_for(&name, dump_id)? => {
+                self.blobs = None;
+                Ok(None)
+            }
+            _ => Err(unexpected(&name)),
+        }
+    }
+}
+
+impl<R: Read> Read for TarStream<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let max = buf
+            .len()
+            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        if max == 0 {
+            return Ok(0);
+        }
+        let n = self.input.read(&mut buf[..max])?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+fn unexpected(name: &str) -> Error {
+    Error::DataIntegrity(format!("unexpected tar member '{name}'"))
+}
+
+/// The OID in a `blob_<oid>.dat` member name.
+fn blob_member_oid(name: &str) -> Option<i32> {
+    name.strip_prefix("blob_")?
+        .strip_suffix(".dat")?
+        .parse()
+        .ok()
+}
+
+/// Whether `name` is the blobs TOC member of the BLOBS entry `dump_id`:
+/// `blobs_<dump_id>.toc`, or `blobs.toc`, which names no entry. The blobs
+/// TOC of another entry is an error.
+fn is_blobs_toc_for(name: &str, dump_id: i32) -> Result<bool> {
+    if name == "blobs.toc" {
+        return Ok(true);
+    }
+    let id = name
+        .strip_prefix("blobs_")
+        .and_then(|n| n.strip_suffix(".toc"))
+        .and_then(|n| n.parse::<i32>().ok());
+    match id {
+        None => Ok(false),
+        Some(id) if id == dump_id => Ok(true),
+        Some(id) => Err(Error::DataIntegrity(format!(
+            "blobs TOC for dump_id {id} where dump_id {dump_id} was expected"
+        ))),
+    }
+}
+
+/// The padding after `size` bytes of member data, to the next block.
+fn padding(size: usize) -> usize {
+    (TAR_BLOCK_SIZE - size % TAR_BLOCK_SIZE) % TAR_BLOCK_SIZE
 }
 
 /// Write a tar format archive to the given path.
@@ -97,15 +277,16 @@ pub fn write_archive(path: &Path, archive: &ArchiveData) -> Result<()> {
         }
 
         if let Some(blobs) = archive.blobs.get(&entry.dump_id) {
-            let toc_name = directory::blob_toc_filename(entry)?;
-            let toc_data = std::fs::read(tmp.path().join(&toc_name))?;
-            write_tar_member(&mut writer, &toc_name, &toc_data)?;
-
+            // As pg_dump does: the blob members, then the blobs TOC.
             for blob in blobs {
                 let name = format!("blob_{}.dat", blob.oid);
                 let data = std::fs::read(tmp.path().join(&name))?;
                 write_tar_member(&mut writer, &name, &data)?;
             }
+
+            let toc_name = directory::blob_toc_filename(entry)?;
+            let toc_data = std::fs::read(tmp.path().join(&toc_name))?;
+            write_tar_member(&mut writer, &toc_name, &toc_data)?;
         }
     }
 
@@ -123,14 +304,14 @@ pub fn write_archive(path: &Path, archive: &ArchiveData) -> Result<()> {
 // -- Tar parsing --
 
 /// Extract the filename from a tar header.
-pub(crate) fn parse_tar_name(header: &[u8]) -> String {
+fn parse_tar_name(header: &[u8]) -> String {
     let raw = &header[..100];
     let end = raw.iter().position(|&b| b == 0).unwrap_or(100);
     String::from_utf8_lossy(&raw[..end]).to_string()
 }
 
 /// Extract the file size from a tar header (octal ASCII at offset 124, 12 bytes).
-pub(crate) fn parse_tar_size(header: &[u8]) -> Result<usize> {
+fn parse_tar_size(header: &[u8]) -> Result<usize> {
     let raw = &header[124..136];
     let s = std::str::from_utf8(raw)
         .map_err(|_| Error::DataIntegrity("invalid tar size field".to_string()))?;
@@ -151,7 +332,7 @@ fn write_tar_member<W: Write>(w: &mut W, name: &str, data: &[u8]) -> Result<()> 
     w.write_all(data)?;
 
     // Pad to 512-byte boundary
-    let padding = (TAR_BLOCK_SIZE - (data.len() % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+    let padding = padding(data.len());
     if padding > 0 {
         w.write_all(&vec![0u8; padding])?;
     }
@@ -369,6 +550,53 @@ mod tests {
         assert_eq!(blobs[0].data, b"blob one");
         assert_eq!(blobs[1].oid, 200);
         assert_eq!(blobs[1].data, b"blob two");
+
+        // The members are in pg_dump's order.
+        let members = tar_members(&std::fs::read(tmp.path()).unwrap());
+        let names: Vec<&str> = members.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "toc.dat",
+                "blob_100.dat",
+                "blob_200.dat",
+                "blobs_1.toc",
+                "restore.sql"
+            ]
+        );
+
+        // libpgdump 2.x wrote the blobs TOC before the blob members.
+        let mut old = Vec::new();
+        for i in [0, 3, 1, 2, 4] {
+            write_tar_member(&mut old, &members[i].0, &members[i].1).unwrap();
+        }
+        old.extend_from_slice(&[0u8; TAR_BLOCK_SIZE * 2]);
+        let parsed = ArchiveReader::from_reader(old.as_slice())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let blobs: Vec<_> = parsed.blobs[&1]
+            .iter()
+            .map(|b| (b.oid, &b.data[..]))
+            .collect();
+        assert_eq!(blobs, [(100, &b"blob one"[..]), (200, &b"blob two"[..])]);
+    }
+
+    /// The name and data of each member of a tar file, in order.
+    fn tar_members(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut members = Vec::new();
+        let mut pos = 0;
+        while let Some(header) = bytes.get(pos..pos + TAR_BLOCK_SIZE) {
+            let name = parse_tar_name(header);
+            if name.is_empty() {
+                break;
+            }
+            let size = parse_tar_size(header).unwrap();
+            pos += TAR_BLOCK_SIZE;
+            members.push((name, bytes[pos..pos + size].to_vec()));
+            pos += size + padding(size);
+        }
+        members
     }
 
     #[test]

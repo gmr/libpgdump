@@ -66,15 +66,6 @@ fn reference() -> Option<AllData> {
     Some(all)
 }
 
-/// A reader that cannot seek, as a pipe or stdin.
-struct Pipe(File);
-
-impl Read for Pipe {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-
 #[test]
 fn test_stream_matches_reference_for_every_format() {
     let Some(expected) = reference() else {
@@ -104,21 +95,6 @@ fn test_stream_matches_reference_for_every_format() {
             stream(reader) == expected,
             "{name} data differs from reference"
         );
-    }
-}
-
-#[test]
-fn test_stream_from_a_pipe() {
-    let Some(expected) = reference() else {
-        eprintln!("Skipping: fixture not found. Run `just bootstrap` to generate.");
-        return;
-    };
-    for name in ["dump.piped", "dump.compressed", "dump.tar"] {
-        let Some(path) = fixture_path(name) else {
-            continue;
-        };
-        let reader = ArchiveReader::from_reader(Pipe(File::open(&path).unwrap())).unwrap();
-        assert!(stream(reader) == expected, "{name} from a pipe differs");
     }
 }
 

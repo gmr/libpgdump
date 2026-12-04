@@ -384,6 +384,85 @@ impl ChunkState {
     }
 }
 
+/// The data blocks of a custom archive, read in one pass.
+///
+/// [`Read`] gives the chunk data of the current table or blob, still
+/// compressed. Data that is not read is skipped.
+pub(crate) struct CustomStream<R> {
+    input: R,
+    int_size: u8,
+    chunk: ChunkState,
+    /// In a blobs block whose terminating zero OID is not read yet.
+    in_blobs: bool,
+}
+
+impl<R: Read> CustomStream<R> {
+    /// `input` must be at the first data block, after the TOC.
+    pub(crate) fn new(input: R, int_size: u8) -> Self {
+        Self {
+            input,
+            int_size,
+            chunk: ChunkState {
+                remaining: 0,
+                done: true,
+            },
+            in_blobs: false,
+        }
+    }
+
+    /// Skip the rest of the current block, then read the next block's type
+    /// and dump_id. Returns `None` at the end of the archive.
+    pub(crate) fn next_block(&mut self) -> Result<Option<(BlockType, i32)>> {
+        std::io::copy(self, &mut std::io::sink())?;
+        while self.next_blob()?.is_some() {}
+        let block = next_block_header(&mut self.input, self.int_size)?;
+        match block {
+            Some((BlockType::Data, _)) => self.chunk = ChunkState::default(),
+            Some((BlockType::Blobs, _)) => self.in_blobs = true,
+            None => {}
+        }
+        Ok(block)
+    }
+
+    /// Skip the rest of the current blob, then start the next blob of the
+    /// current blobs block. Returns its OID, or `None` after the last one.
+    pub(crate) fn next_blob(&mut self) -> Result<Option<i32>> {
+        if !self.in_blobs {
+            return Ok(None);
+        }
+        std::io::copy(self, &mut std::io::sink())?;
+        let oid = read_int(&mut self.input, self.int_size)?;
+        if oid == 0 {
+            self.in_blobs = false;
+            return Ok(None);
+        }
+        self.chunk = ChunkState::default();
+        Ok(Some(oid))
+    }
+}
+
+impl<R: Read> Read for CustomStream<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.chunk.read(&mut self.input, self.int_size, buf)
+    }
+}
+
+/// Read a data block's type and dump_id. Returns `None` at the end of the
+/// archive.
+fn next_block_header<R: Read + ?Sized>(
+    r: &mut R,
+    int_size: u8,
+) -> Result<Option<(BlockType, i32)>> {
+    let mut type_byte = [0u8; 1];
+    // read_exact retries Interrupted reads; EOF here ends the data blocks.
+    match r.read_exact(&mut type_byte) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        result => result?,
+    }
+    let block_type = parse_block_type(type_byte[0])?;
+    Ok(Some((block_type, read_int(r, int_size)?)))
+}
+
 /// Read the header, timestamp, metadata strings, and all TOC entries.
 /// Shared by `ArchiveReader` and `CustomReader`.
 pub fn read_metadata<R: Read>(r: &mut R) -> Result<ArchiveMetadata> {
@@ -614,7 +693,7 @@ fn read_block_header<R: Read>(r: &mut R, int_size: u8, expected_dump_id: i32) ->
     Ok(block_type)
 }
 
-pub(crate) fn parse_block_type(byte: u8) -> Result<BlockType> {
+fn parse_block_type(byte: u8) -> Result<BlockType> {
     BlockType::from_byte(byte)
         .ok_or_else(|| Error::DataIntegrity(format!("unknown block type: {byte}")))
 }
@@ -659,7 +738,7 @@ fn read_data_blocks<R: Read + Seek>(
 /// `block_offsets` holds the offsets for `NotSet` entries, from
 /// [`scan_unpositioned_blocks`].
 fn data_block_offset(entry: &Entry, block_offsets: &HashMap<i32, u64>) -> Result<Option<u64>> {
-    if !entry.had_dumper {
+    if !entry.has_data() {
         return Ok(None);
     }
     match entry.data_state {
@@ -698,14 +777,10 @@ fn scan_unpositioned_blocks<R: Read + Seek>(
     }
     loop {
         let pos = r.stream_position()?;
-        let mut type_byte = [0u8; 1];
-        // read_exact retries Interrupted reads; EOF here ends the data blocks.
-        match r.read_exact(&mut type_byte) {
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(offsets),
-            result => result?,
-        }
-        let block_type = parse_block_type(type_byte[0])?;
-        offsets.insert(read_int(r, int_size)?, pos);
+        let Some((block_type, dump_id)) = next_block_header(r, int_size)? else {
+            return Ok(offsets);
+        };
+        offsets.insert(dump_id, pos);
         // Read through the chunks instead of seeking past them: a seek
         // empties a BufReader's buffer, and chunks are small.
         match block_type {
