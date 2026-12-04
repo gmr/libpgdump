@@ -137,8 +137,10 @@ bootstrap:
     docker_exec /usr/bin/pg_dump -Fc -U postgres -f /data/dump.inserts -d postgres --compress=0 --inserts
     # A pipe is not seekable, so pg_dump writes the TOC without data offsets
     docker_exec bash -o pipefail -c '/usr/bin/pg_dump -Fc -U postgres -d postgres --compress=0 | cat > /data/dump.piped'
-    # pg_dump 16 added lz4 and zstd; older servers skip these fixtures
-    docker_exec bash -c '[ "$PG_MAJOR" -lt 16 ] || for c in lz4 zstd; do rm -rf /data/dump.directory-$c && /usr/bin/pg_dump -Fc -U postgres -f /data/dump.$c -d postgres --compress=$c && /usr/bin/pg_dump -Fd -U postgres -f /data/dump.directory-$c -d postgres --compress=$c || exit; done'
+    # pg_dump 16 added lz4 and zstd; older servers skip these fixtures.
+    # Remove old copies first, so that an older server does not keep stale fixtures.
+    docker_exec rm -rf /data/dump.lz4 /data/dump.zstd /data/dump.directory-lz4 /data/dump.directory-zstd
+    docker_exec bash -c '[ "$PG_MAJOR" -lt 16 ] || for c in lz4 zstd; do /usr/bin/pg_dump -Fc -U postgres -f /data/dump.$c -d postgres --compress=$c && /usr/bin/pg_dump -Fd -U postgres -f /data/dump.directory-$c -d postgres --compress=$c || exit; done'
     docker_exec rm -rf /data/dump.directory /data/dump.directory-compressed
     docker_exec /usr/bin/pg_dump -Fd -U postgres -f /data/dump.directory -d postgres --compress=0
     docker_exec /usr/bin/pg_dump -Fd -U postgres -f /data/dump.directory-compressed -d postgres --compress=9
@@ -172,8 +174,10 @@ fixtures:
     docker_exec /usr/bin/pg_dump -Fc -U postgres -f /data/dump.inserts -d postgres --compress=0 --inserts
     # A pipe is not seekable, so pg_dump writes the TOC without data offsets
     docker_exec bash -o pipefail -c '/usr/bin/pg_dump -Fc -U postgres -d postgres --compress=0 | cat > /data/dump.piped'
-    # pg_dump 16 added lz4 and zstd; older servers skip these fixtures
-    docker_exec bash -c '[ "$PG_MAJOR" -lt 16 ] || for c in lz4 zstd; do rm -rf /data/dump.directory-$c && /usr/bin/pg_dump -Fc -U postgres -f /data/dump.$c -d postgres --compress=$c && /usr/bin/pg_dump -Fd -U postgres -f /data/dump.directory-$c -d postgres --compress=$c || exit; done'
+    # pg_dump 16 added lz4 and zstd; older servers skip these fixtures.
+    # Remove old copies first, so that an older server does not keep stale fixtures.
+    docker_exec rm -rf /data/dump.lz4 /data/dump.zstd /data/dump.directory-lz4 /data/dump.directory-zstd
+    docker_exec bash -c '[ "$PG_MAJOR" -lt 16 ] || for c in lz4 zstd; do /usr/bin/pg_dump -Fc -U postgres -f /data/dump.$c -d postgres --compress=$c && /usr/bin/pg_dump -Fd -U postgres -f /data/dump.directory-$c -d postgres --compress=$c || exit; done'
     docker_exec rm -rf /data/dump.directory /data/dump.directory-compressed
     docker_exec /usr/bin/pg_dump -Fd -U postgres -f /data/dump.directory -d postgres --compress=0
     docker_exec /usr/bin/pg_dump -Fd -U postgres -f /data/dump.directory-compressed -d postgres --compress=9
