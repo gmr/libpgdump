@@ -250,6 +250,13 @@ impl<R: Read> ArchiveReader<R> {
                     "data for dump_id {dump_id}, which is not in the TOC"
                 ))
             })?;
+        // Table data for a BLOBS entry does not supply its large objects.
+        if (block_type == BlockType::Blobs) != (entry.desc == ObjectType::Blobs) {
+            return Err(Error::DataIntegrity(format!(
+                "{block_type:?} block for dump_id {dump_id}, which is a {} entry",
+                entry.desc.as_str()
+            )));
+        }
         let compression = self.metadata.header.compression;
         let kind = match block_type {
             BlockType::Data => DataKind::Table(decompress(compression, stream)?),

@@ -229,12 +229,15 @@ fn unexpected(name: &str) -> Error {
     Error::DataIntegrity(format!("unexpected tar member '{name}'"))
 }
 
-/// The OID in a `blob_<oid>.dat` member name.
+/// The OID in a `blob_<oid>.dat` member name. Accept only the name that
+/// pg_dump writes: `blob_0100.dat` is not large object 100.
 fn blob_member_oid(name: &str) -> Option<i32> {
-    name.strip_prefix("blob_")?
+    let oid: i32 = name
+        .strip_prefix("blob_")?
         .strip_suffix(".dat")?
         .parse()
-        .ok()
+        .ok()?;
+    (name == format!("blob_{oid}.dat")).then_some(oid)
 }
 
 /// Read a blobs TOC member and return its OIDs in order. Each line must name
@@ -692,6 +695,38 @@ mod tests {
                 *name = "01.dat".to_string();
             }
         }
+        let result = ArchiveReader::from_reader(build_tar(&members).as_slice())
+            .unwrap()
+            .read_all();
+        assert!(matches!(result, Err(Error::DataIntegrity(_))));
+    }
+
+    #[test]
+    fn test_tar_rejects_noncanonical_blob_member_name() {
+        let archive = blobs_archive("blobs_1.toc");
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        write_archive(tmp.path(), &archive).unwrap();
+        let mut members = tar_members(&std::fs::read(tmp.path()).unwrap());
+        for (name, _) in &mut members {
+            if name == "blob_100.dat" {
+                *name = "blob_0100.dat".to_string();
+            }
+        }
+        let result = ArchiveReader::from_reader(build_tar(&members).as_slice())
+            .unwrap()
+            .read_all();
+        assert!(matches!(result, Err(Error::DataIntegrity(_))));
+    }
+
+    #[test]
+    fn test_tar_rejects_table_data_member_for_blobs_entry() {
+        let archive = blobs_archive("blobs_1.toc");
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        write_archive(tmp.path(), &archive).unwrap();
+        let mut members = tar_members(&std::fs::read(tmp.path()).unwrap());
+        // Replace the blob members and the blobs TOC with a `1.dat` member.
+        members.retain(|(name, _)| !name.starts_with("blob"));
+        members.insert(1, ("1.dat".to_string(), b"row\n".to_vec()));
         let result = ArchiveReader::from_reader(build_tar(&members).as_slice())
             .unwrap()
             .read_all();
