@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::compress;
 use crate::constants::MAGIC;
@@ -23,25 +23,6 @@ pub enum EntryData {
     Data(Vec<u8>),
     /// List of large objects for a BLOBS entry.
     Blobs(Vec<Blob>),
-}
-
-/// Read a custom format archive from a reader.
-pub fn read_archive<R: Read + Seek>(r: &mut R) -> Result<ArchiveData> {
-    let metadata = read_metadata(r)?;
-    let offsets = scan_unpositioned_blocks(r, metadata.header.int_size, &metadata.entries)?;
-
-    let (data, blobs) = read_data_blocks(r, &metadata.header, &metadata.entries, &offsets)?;
-
-    Ok(ArchiveData {
-        header: metadata.header,
-        timestamp: metadata.timestamp,
-        dbname: metadata.dbname,
-        server_version: metadata.server_version,
-        dump_version: metadata.dump_version,
-        entries: metadata.entries,
-        data,
-        blobs,
-    })
 }
 
 /// A lazy reader for custom format (`-Fc`) PostgreSQL dump archives.
@@ -311,15 +292,14 @@ impl<R: Read> Read for CompressedEntryReader<'_, R> {
 pub struct RawEntryReader<'a, R: Read> {
     reader: &'a mut R,
     int_size: u8,
-    done: bool,
-    chunk_remaining: usize,
+    state: ChunkState,
 }
 
 impl<R: Read> std::fmt::Debug for RawEntryReader<'_, R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EntryReader")
-            .field("done", &self.done)
-            .field("chunk_remaining", &self.chunk_remaining)
+            .field("done", &self.state.done)
+            .field("chunk_remaining", &self.state.remaining)
             .finish()
     }
 }
@@ -329,8 +309,7 @@ impl<R: Read> RawEntryReader<'_, R> {
         RawEntryReader {
             reader,
             int_size,
-            done: false,
-            chunk_remaining: 0,
+            state: ChunkState::default(),
         }
     }
 
@@ -339,58 +318,153 @@ impl<R: Read> RawEntryReader<'_, R> {
     /// If no chunk is currently active, this reads the next chunk header so
     /// callers can size their output buffer before calling `read`.
     pub fn remaining_bytes_in_chunk(&mut self) -> std::io::Result<usize> {
-        if self.chunk_remaining == 0 {
-            self.fill_chunk_header()?;
+        if self.state.remaining == 0 {
+            self.state.next_chunk(self.reader, self.int_size)?;
         }
-        Ok(self.chunk_remaining)
+        Ok(self.state.remaining)
     }
+}
 
-    /// Read the next chunk size from the archive stream.
-    fn fill_chunk_header(&mut self) -> std::result::Result<(), std::io::Error> {
+impl<R: Read> Read for RawEntryReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.state.read(self.reader, self.int_size, buf)
+    }
+}
+
+/// Where a reader is within one sequence of length-prefixed chunks.
+///
+/// It is kept apart from the reader, so that a caller can stop reading in
+/// the middle of a sequence and later skip the rest of it.
+#[derive(Debug, Default)]
+pub(crate) struct ChunkState {
+    /// Bytes left in the current chunk.
+    remaining: usize,
+    /// The zero-length terminator has been read.
+    pub(crate) done: bool,
+}
+
+impl ChunkState {
+    /// Read the next chunk's length. A length of 0 ends the sequence.
+    fn next_chunk<R: Read + ?Sized>(&mut self, r: &mut R, int_size: u8) -> std::io::Result<()> {
         if self.done {
             return Ok(());
         }
-
-        let chunk_size = read_int(self.reader, self.int_size).map_err(std::io::Error::other)?;
-
-        if chunk_size == 0 {
-            self.done = true;
-            self.chunk_remaining = 0;
-            return Ok(());
-        }
+        let chunk_size = read_int(r, int_size).map_err(std::io::Error::other)?;
         if chunk_size < 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("negative chunk size: {chunk_size}"),
             ));
         }
-
-        self.chunk_remaining = chunk_size as usize;
+        self.done = chunk_size == 0;
+        self.remaining = chunk_size as usize;
         Ok(())
     }
-}
 
-impl<R: Read> Read for RawEntryReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    /// Read chunk bytes from `r`; returns 0 after the terminator.
+    pub(crate) fn read<R: Read + ?Sized>(
+        &mut self,
+        r: &mut R,
+        int_size: u8,
+        buf: &mut [u8],
+    ) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.chunk_remaining == 0 {
-            self.fill_chunk_header()?;
+        if self.remaining == 0 {
+            self.next_chunk(r, int_size)?;
         }
-        if self.chunk_remaining == 0 {
+        if self.remaining == 0 {
             return Ok(0);
         }
-
-        let to_copy = self.chunk_remaining.min(buf.len());
-        self.reader.read_exact(&mut buf[..to_copy])?;
-        self.chunk_remaining -= to_copy;
+        let to_copy = self.remaining.min(buf.len());
+        r.read_exact(&mut buf[..to_copy])?;
+        self.remaining -= to_copy;
         Ok(to_copy)
     }
 }
 
+/// The data blocks of a custom archive, read in one pass.
+///
+/// [`Read`] gives the chunk data of the current table or blob, still
+/// compressed. Data that is not read is skipped.
+pub(crate) struct CustomStream<R> {
+    input: R,
+    int_size: u8,
+    chunk: ChunkState,
+    /// In a blobs block whose terminating zero OID is not read yet.
+    in_blobs: bool,
+}
+
+impl<R: Read> CustomStream<R> {
+    /// `input` must be at the first data block, after the TOC.
+    pub(crate) fn new(input: R, int_size: u8) -> Self {
+        Self {
+            input,
+            int_size,
+            chunk: ChunkState {
+                remaining: 0,
+                done: true,
+            },
+            in_blobs: false,
+        }
+    }
+
+    /// Skip the rest of the current block, then read the next block's type
+    /// and dump_id. Returns `None` at the end of the archive.
+    pub(crate) fn next_block(&mut self) -> Result<Option<(BlockType, i32)>> {
+        std::io::copy(self, &mut std::io::sink())?;
+        while self.next_blob()?.is_some() {}
+        let block = next_block_header(&mut self.input, self.int_size)?;
+        match block {
+            Some((BlockType::Data, _)) => self.chunk = ChunkState::default(),
+            Some((BlockType::Blobs, _)) => self.in_blobs = true,
+            None => {}
+        }
+        Ok(block)
+    }
+
+    /// Skip the rest of the current blob, then start the next blob of the
+    /// current blobs block. Returns its OID, or `None` after the last one.
+    pub(crate) fn next_blob(&mut self) -> Result<Option<i32>> {
+        if !self.in_blobs {
+            return Ok(None);
+        }
+        std::io::copy(self, &mut std::io::sink())?;
+        let oid = read_int(&mut self.input, self.int_size)?;
+        if oid == 0 {
+            self.in_blobs = false;
+            return Ok(None);
+        }
+        self.chunk = ChunkState::default();
+        Ok(Some(oid))
+    }
+}
+
+impl<R: Read> Read for CustomStream<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.chunk.read(&mut self.input, self.int_size, buf)
+    }
+}
+
+/// Read a data block's type and dump_id. Returns `None` at the end of the
+/// archive.
+fn next_block_header<R: Read + ?Sized>(
+    r: &mut R,
+    int_size: u8,
+) -> Result<Option<(BlockType, i32)>> {
+    let mut type_byte = [0u8; 1];
+    // read_exact retries Interrupted reads; EOF here ends the data blocks.
+    match r.read_exact(&mut type_byte) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        result => result?,
+    }
+    let block_type = parse_block_type(type_byte[0])?;
+    Ok(Some((block_type, read_int(r, int_size)?)))
+}
+
 /// Read the header, timestamp, metadata strings, and all TOC entries.
-/// Shared by `read_archive` (eager) and `CustomReader::open` (lazy).
+/// Shared by `ArchiveReader` and `CustomReader`.
 pub fn read_metadata<R: Read>(r: &mut R) -> Result<ArchiveMetadata> {
     let header = read_header(r)?;
     let int_size = header.int_size;
@@ -406,7 +480,8 @@ pub fn read_metadata<R: Read>(r: &mut R) -> Result<ArchiveMetadata> {
             "invalid TOC entry count: {toc_count}"
         )));
     }
-    let mut entries = Vec::with_capacity(toc_count as usize);
+    // Not sized from toc_count: it is untrusted input.
+    let mut entries = Vec::new();
     for _ in 0..toc_count {
         entries.push(read_entry(r, &header)?);
     }
@@ -664,7 +739,7 @@ fn read_data_blocks<R: Read + Seek>(
 /// `block_offsets` holds the offsets for `NotSet` entries, from
 /// [`scan_unpositioned_blocks`].
 fn data_block_offset(entry: &Entry, block_offsets: &HashMap<i32, u64>) -> Result<Option<u64>> {
-    if !entry.had_dumper {
+    if !entry.has_data() {
         return Ok(None);
     }
     match entry.data_state {
@@ -703,14 +778,10 @@ fn scan_unpositioned_blocks<R: Read + Seek>(
     }
     loop {
         let pos = r.stream_position()?;
-        let mut type_byte = [0u8; 1];
-        // read_exact retries Interrupted reads; EOF here ends the data blocks.
-        match r.read_exact(&mut type_byte) {
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(offsets),
-            result => result?,
-        }
-        let block_type = parse_block_type(type_byte[0])?;
-        offsets.insert(read_int(r, int_size)?, pos);
+        let Some((block_type, dump_id)) = next_block_header(r, int_size)? else {
+            return Ok(offsets);
+        };
+        offsets.insert(dump_id, pos);
         // Read through the chunks instead of seeking past them: a seek
         // empties a BufReader's buffer, and chunks are small.
         match block_type {
@@ -752,61 +823,240 @@ fn read_blob_data<R: Read>(r: &mut R, header: &Header) -> Result<Vec<Blob>> {
 /// Each chunk: length (int), then that many bytes of compressed data.
 /// A length of 0 terminates the sequence.
 fn read_compressed_data<R: Read>(r: &mut R, header: &Header) -> Result<Vec<u8>> {
-    let reader = EntryReader::new(r, header.int_size, header.compression)?;
+    let mut raw = RawEntryReader::new(r, header.int_size);
     let mut decompressed_data = Vec::new();
-    let mut buf_reader = std::io::BufReader::new(reader);
-    buf_reader.read_to_end(&mut decompressed_data)?;
+    compress::decompressor(header.compression, &mut raw)?.read_to_end(&mut decompressed_data)?;
+    // A decompressor can stop at the end of its frame, before the
+    // zero-length chunk that ends the data. Read up to that chunk, so that
+    // the next read starts after the data.
+    std::io::copy(&mut raw, &mut std::io::sink())?;
     Ok(decompressed_data)
 }
 
-/// Write a custom format archive.
-pub fn write_archive<W: std::io::Write + Seek>(w: &mut W, archive: &ArchiveData) -> Result<()> {
-    let int_size = archive.header.int_size;
-    let off_size = archive.header.off_size;
+/// Writes a custom archive in one pass: the header and TOC, then each
+/// entry's data block.
+///
+/// The TOC comes first, so each data offset is written as `NotSet`.
+/// [`finish`](Self::finish) returns the bytes that set the offsets, for an
+/// output that can seek back. Which entries get data is checked by
+/// [`ArchiveWriter`](crate::ArchiveWriter), not here.
+pub(crate) struct CustomWriter<W: Write> {
+    out: Counter<W>,
+    int_size: u8,
+    off_size: u8,
+    compression: CompressionAlgorithm,
+    /// The position of each entry's data offset in the output.
+    offset_pos: HashMap<i32, u64>,
+    /// The offset position and data block position of each block written.
+    blocks: Vec<(u64, u64)>,
+}
 
-    write_header(w, &archive.header)?;
+/// The position of a data offset in the TOC, and the bytes to write there.
+pub(crate) type OffsetPatch = (u64, Vec<u8>);
 
-    // Write compression for pre-1.15 (handled inside write_header)
+impl<W: Write> CustomWriter<W> {
+    /// Write the header and TOC. `start` is the output's position, so that
+    /// the data offsets are positions in the whole output.
+    pub(crate) fn new(out: W, start: u64, metadata: &ArchiveMetadata) -> Result<Self> {
+        let header = Header {
+            format: Format::Custom,
+            ..metadata.header.clone()
+        };
+        let int_size = header.int_size;
+        let mut out = Counter {
+            inner: out,
+            pos: start,
+        };
+        write_header(&mut out, &header)?;
+        write_timestamp(&mut out, &metadata.timestamp, int_size)?;
+        write_string(&mut out, Some(&metadata.dbname), int_size)?;
+        write_string(&mut out, Some(&metadata.server_version), int_size)?;
+        write_string(&mut out, Some(&metadata.dump_version), int_size)?;
+        write_int(&mut out, metadata.entries.len() as i32, int_size)?;
 
-    write_timestamp(w, &archive.timestamp, int_size)?;
-    write_string(w, Some(&archive.dbname), int_size)?;
-    write_string(w, Some(&archive.server_version), int_size)?;
-    write_string(w, Some(&archive.dump_version), int_size)?;
-
-    // Write entry count
-    write_int(w, archive.entries.len() as i32, int_size)?;
-
-    // First pass: write entries with placeholder offsets, recording positions
-    let mut offset_positions = Vec::new();
-    for entry in &archive.entries {
-        offset_positions.push(write_entry(w, entry, &archive.header)?);
+        let mut offset_pos = HashMap::new();
+        for entry in &metadata.entries {
+            write_entry(&mut out, entry, &header)?;
+            offset_pos.insert(entry.dump_id, out.pos);
+            let state = if entry.has_data() {
+                OffsetState::NotSet
+            } else {
+                OffsetState::NoData
+            };
+            write_offset(&mut out, state, 0, header.off_size)?;
+        }
+        Ok(Self {
+            out,
+            int_size,
+            off_size: header.off_size,
+            compression: header.compression,
+            offset_pos,
+            blocks: Vec::new(),
+        })
     }
 
-    // Write data blocks and record actual offsets
-    let mut actual_offsets: HashMap<i32, u64> = HashMap::new();
-    for entry in &archive.entries {
-        // Check for blob data first, then regular data
-        if let Some(blobs) = archive.blobs.get(&entry.dump_id) {
-            let pos = w.stream_position()?;
-            actual_offsets.insert(entry.dump_id, pos);
-            write_blob_block(w, &archive.header, entry.dump_id, blobs)?;
-        } else if let Some(data) = archive.data.get(&entry.dump_id) {
-            let pos = w.stream_position()?;
-            actual_offsets.insert(entry.dump_id, pos);
-            write_data_block(w, &archive.header, entry.dump_id, data)?;
+    /// Start the data block of `dump_id`, and return a writer of its data.
+    pub(crate) fn table_data(&mut self, dump_id: i32) -> Result<CustomData<'_>> {
+        self.start_block(dump_id, BlockType::Data)?;
+        Ok(CustomData(compress::compressor(
+            self.compression,
+            ChunkWriter::new(&mut self.out, self.int_size),
+        )?))
+    }
+
+    /// Start the blobs block of `dump_id`.
+    pub(crate) fn blobs(&mut self, dump_id: i32) -> Result<CustomBlobs<'_>> {
+        self.start_block(dump_id, BlockType::Blobs)?;
+        Ok(CustomBlobs {
+            out: &mut self.out,
+            int_size: self.int_size,
+            compression: self.compression,
+        })
+    }
+
+    fn start_block(&mut self, dump_id: i32, block_type: BlockType) -> Result<()> {
+        self.blocks.push((self.offset_pos[&dump_id], self.out.pos));
+        write_byte(&mut self.out, block_type as u8)?;
+        write_int(&mut self.out, dump_id, self.int_size)
+    }
+
+    /// Return the output, and the position and bytes of each data offset
+    /// to set.
+    pub(crate) fn finish(self) -> Result<(W, Vec<OffsetPatch>)> {
+        let mut patches = Vec::with_capacity(self.blocks.len());
+        for (offset_pos, block_pos) in self.blocks {
+            let mut bytes = Vec::new();
+            write_offset(&mut bytes, OffsetState::Set, block_pos, self.off_size)?;
+            patches.push((offset_pos, bytes));
+        }
+        Ok((self.out.inner, patches))
+    }
+}
+
+/// The data of one data block, compressed into chunks.
+pub(crate) struct CustomData<'a>(Box<dyn compress::Compressor<ChunkWriter<'a>> + 'a>);
+
+impl CustomData<'_> {
+    /// End the compressed data, then the block.
+    pub(crate) fn finish(self) -> Result<()> {
+        self.0.finish()?.finish()
+    }
+}
+
+impl Write for CustomData<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// The large objects of one blobs block.
+pub(crate) struct CustomBlobs<'a> {
+    out: &'a mut dyn Write,
+    int_size: u8,
+    compression: CompressionAlgorithm,
+}
+
+impl CustomBlobs<'_> {
+    /// Write one large object: its OID, then its data as compressed chunks.
+    pub(crate) fn add(&mut self, oid: i32, data: &mut dyn Read) -> Result<()> {
+        if oid == 0 {
+            return Err(Error::DataIntegrity(
+                "large object OID 0 is not valid".into(),
+            ));
+        }
+        write_int(self.out, oid, self.int_size)?;
+        let chunks = ChunkWriter::new(&mut *self.out, self.int_size);
+        let mut blob = CustomData(compress::compressor(self.compression, chunks)?);
+        std::io::copy(data, &mut blob)?;
+        blob.finish()
+    }
+
+    /// Write the zero OID that ends the block.
+    pub(crate) fn finish(self) -> Result<()> {
+        write_int(self.out, 0, self.int_size)
+    }
+}
+
+/// Writes data as chunks of up to [`CHUNK_SIZE`] bytes: each is its length,
+/// then its bytes. [`finish`](ChunkWriter::finish) writes the zero-length
+/// chunk that ends the data.
+pub(crate) struct ChunkWriter<'a> {
+    out: &'a mut dyn Write,
+    int_size: u8,
+    /// The largest chunk: [`CHUNK_SIZE`], or less when a length of that
+    /// size does not fit in `int_size` bytes.
+    max: usize,
+    buf: Vec<u8>,
+}
+
+/// The largest chunk that the writer makes. Small chunks waste space on
+/// their lengths, and pg_restore holds a whole chunk in memory.
+const CHUNK_SIZE: usize = 32 * 1024;
+
+impl<'a> ChunkWriter<'a> {
+    fn new(out: &'a mut dyn Write, int_size: u8) -> Self {
+        // A length of 2 or more bytes holds CHUNK_SIZE.
+        let fits = (1usize << (8 * u32::from(int_size.min(2)))) - 1;
+        Self {
+            out,
+            int_size,
+            max: CHUNK_SIZE.min(fits),
+            buf: Vec::new(),
         }
     }
 
-    // Second pass: go back and fix the offsets
-    for (i, entry) in archive.entries.iter().enumerate() {
-        let offset_file_pos = offset_positions[i];
-        if let Some(&actual_offset) = actual_offsets.get(&entry.dump_id) {
-            w.seek(SeekFrom::Start(offset_file_pos))?;
-            write_offset(w, OffsetState::Set, actual_offset, off_size)?;
+    fn write_chunk(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
         }
+        write_int(self.out, self.buf.len() as i32, self.int_size).map_err(std::io::Error::other)?;
+        self.out.write_all(&self.buf)?;
+        self.buf.clear();
+        Ok(())
     }
 
-    Ok(())
+    fn finish(mut self) -> Result<()> {
+        self.write_chunk()?;
+        write_int(self.out, 0, self.int_size)
+    }
+}
+
+impl Write for ChunkWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.max - self.buf.len());
+        self.buf.extend_from_slice(&buf[..n]);
+        if self.buf.len() == self.max {
+            self.write_chunk()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.write_chunk()?;
+        self.out.flush()
+    }
+}
+
+/// A writer that counts the bytes written, to know block positions.
+struct Counter<W> {
+    inner: W,
+    pos: u64,
+}
+
+impl<W: Write> Write for Counter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn write_header<W: std::io::Write>(w: &mut W, header: &Header) -> Result<()> {
@@ -839,10 +1089,9 @@ fn write_header<W: std::io::Write>(w: &mut W, header: &Header) -> Result<()> {
     Ok(())
 }
 
-/// Write an entry, returning the file position of the offset field (for later fixup).
-fn write_entry<W: std::io::Write + Seek>(w: &mut W, entry: &Entry, header: &Header) -> Result<u64> {
+/// Write a TOC entry, up to and not including its data offset.
+fn write_entry<W: Write>(w: &mut W, entry: &Entry, header: &Header) -> Result<()> {
     let int_size = header.int_size;
-    let off_size = header.off_size;
     let version = header.version;
 
     write_int(w, entry.dump_id, int_size)?;
@@ -898,88 +1147,6 @@ fn write_entry<W: std::io::Write + Seek>(w: &mut W, entry: &Entry, header: &Head
         write_string(w, None, int_size)?;
     }
 
-    // Record position of offset for later fixup
-    let offset_pos = w.stream_position()?;
-    write_offset(w, entry.data_state, entry.offset, off_size)?;
-
-    Ok(offset_pos)
-}
-
-/// Write a BLK_DATA block (block type + dump_id + compressed chunks + terminator).
-fn write_data_block<W: std::io::Write>(
-    w: &mut W,
-    header: &Header,
-    dump_id: i32,
-    data: &[u8],
-) -> Result<()> {
-    write_byte(w, BlockType::Data as u8)?;
-    write_int(w, dump_id, header.int_size)?;
-
-    if data.is_empty() {
-        write_int(w, 0, header.int_size)?;
-        return Ok(());
-    }
-
-    write_compressed_chunks(w, header, data)?;
-
-    // Write terminator (zero-length chunk)
-    write_int(w, 0, header.int_size)?;
-    Ok(())
-}
-
-/// Write a BLK_BLOBS block from individual blob entries.
-///
-/// Structure: block_type + dump_id + (oid + compressed_chunks + terminator)... + oid(0)
-fn write_blob_block<W: std::io::Write>(
-    w: &mut W,
-    header: &Header,
-    dump_id: i32,
-    blobs: &[Blob],
-) -> Result<()> {
-    write_byte(w, BlockType::Blobs as u8)?;
-    write_int(w, dump_id, header.int_size)?;
-
-    for blob in blobs {
-        write_int(w, blob.oid, header.int_size)?;
-        write_compressed_chunks(w, header, &blob.data)?;
-        // Terminator for this blob's data
-        write_int(w, 0, header.int_size)?;
-    }
-
-    // Terminating zero OID
-    write_int(w, 0, header.int_size)?;
-    Ok(())
-}
-
-/// Write data as compressed (or uncompressed) chunks.
-fn write_compressed_chunks<W: std::io::Write>(
-    w: &mut W,
-    header: &Header,
-    data: &[u8],
-) -> Result<()> {
-    if data.is_empty() {
-        return Ok(());
-    }
-
-    match header.compression {
-        CompressionAlgorithm::None => {
-            for chunk in data.chunks(4096) {
-                write_int(w, chunk.len() as i32, header.int_size)?;
-                w.write_all(chunk)?;
-            }
-        }
-        _ => {
-            let mut compressed = Vec::new();
-            {
-                let mut comp = compress::compressor(header.compression, &mut compressed)?;
-                comp.write_all(data)?;
-                comp.flush()?;
-            }
-            write_int(w, compressed.len() as i32, header.int_size)?;
-            w.write_all(&compressed)?;
-        }
-    }
-
     Ok(())
 }
 
@@ -988,6 +1155,45 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+    use crate::writer::ArchiveWriter;
+
+    /// Read a whole archive in one pass, as `Dump::load` does.
+    fn read_archive<R: Read>(r: &mut R) -> Result<ArchiveData> {
+        crate::reader::ArchiveReader::from_reader(r)?.read_all()
+    }
+
+    /// Write a whole archive to `buf`, with the data offsets set.
+    fn write_archive(buf: &mut Cursor<Vec<u8>>, archive: &ArchiveData) -> Result<()> {
+        let writer = ArchiveWriter::seekable(buf, Format::Custom, &toc_of(archive))?;
+        write_data(writer, archive).map(drop)
+    }
+
+    /// The TOC of `archive`, where an entry has data when the archive has
+    /// data for it.
+    fn toc_of(archive: &ArchiveData) -> ArchiveMetadata {
+        let mut entries = archive.entries.clone();
+        for entry in &mut entries {
+            let id = entry.dump_id;
+            entry.had_dumper = archive.data.contains_key(&id) || archive.blobs.contains_key(&id);
+            entry.data_state = if entry.had_dumper {
+                OffsetState::NotSet
+            } else {
+                OffsetState::NoData
+            };
+        }
+        ArchiveMetadata {
+            header: archive.header.clone(),
+            timestamp: archive.timestamp.clone(),
+            dbname: archive.dbname.clone(),
+            server_version: archive.server_version.clone(),
+            dump_version: archive.dump_version.clone(),
+            entries,
+        }
+    }
+
+    fn write_data<W: Write>(writer: ArchiveWriter<W>, archive: &ArchiveData) -> Result<W> {
+        crate::writer::write_entries(writer, &archive.entries, &archive.data, &archive.blobs)
+    }
 
     fn make_test_header() -> Header {
         Header {
@@ -1226,7 +1432,8 @@ mod tests {
 
     #[test]
     fn test_raw_entry_reader_remaining_bytes_in_chunk() {
-        let data = vec![b'x'; 5000];
+        // Chunks are at most CHUNK_SIZE bytes: here two, the second short.
+        let data = vec![b'x'; CHUNK_SIZE + 904];
         let bytes = make_data_archive(make_test_header(), &data);
 
         let mut reader = CustomReader::open(Cursor::new(bytes)).unwrap();
@@ -1234,7 +1441,7 @@ mod tests {
 
         match &mut entry_reader {
             EntryReader::Raw(raw) => {
-                assert_eq!(raw.remaining_bytes_in_chunk().unwrap(), 4096);
+                assert_eq!(raw.remaining_bytes_in_chunk().unwrap(), CHUNK_SIZE);
 
                 let mut first = vec![0u8; raw.remaining_bytes_in_chunk().unwrap()];
                 raw.read_exact(&mut first).unwrap();
@@ -1481,21 +1688,8 @@ mod tests {
     /// Write `archive` as pg_dump does to a pipe: every TOC offset is
     /// `NotSet`, so a reader must find the data blocks by scanning.
     fn write_unpositioned(archive: &ArchiveData) -> Vec<u8> {
-        let mut full = Cursor::new(Vec::new());
-        write_archive(&mut full, archive).unwrap();
-        // Without data, write_archive keeps each entry's NotSet offset.
-        // Offsets have a fixed width, so the TOC lengths are the same.
-        let mut toc = Cursor::new(Vec::new());
-        let toc_only = ArchiveData {
-            data: HashMap::new(),
-            blobs: HashMap::new(),
-            ..archive.clone()
-        };
-        write_archive(&mut toc, &toc_only).unwrap();
-        let mut bytes = toc.into_inner();
-        let toc_len = bytes.len();
-        bytes.extend_from_slice(&full.into_inner()[toc_len..]);
-        bytes
+        let writer = ArchiveWriter::new(Vec::new(), Format::Custom, &toc_of(archive)).unwrap();
+        write_data(writer, archive).unwrap()
     }
 
     /// A BLOBS entry (dump_id 1) followed by a TABLE DATA entry (dump_id 2),
@@ -1545,10 +1739,58 @@ mod tests {
         let mut entry = archive.entries[1].clone();
         entry.dump_id = 3;
         archive.entries.push(entry);
-        let bytes = write_unpositioned(&archive);
+        // The writer does not write a TOC entry with data and no block. The
+        // last block is dump_id 3's, so cut it off an archive that has it.
+        let without = write_unpositioned(&archive);
+        archive.data.insert(3, b"2\tBob\n".to_vec());
+        let mut bytes = write_unpositioned(&archive);
+        bytes.truncate(without.len());
         assert!(matches!(
             read_archive(&mut Cursor::new(bytes)),
             Err(Error::DataIntegrity(_))
         ));
+    }
+
+    #[test]
+    fn test_archive_reader_skips_the_rest_of_a_blobs_block() {
+        use crate::reader::{ArchiveReader, DataKind};
+        let bytes = write_unpositioned(&make_unpositioned_archive());
+        let mut reader = ArchiveReader::from_reader(Cursor::new(bytes)).unwrap();
+        {
+            // Read one byte of the first large object, then stop.
+            let item = reader.next_data().unwrap().unwrap();
+            assert_eq!(item.entry.dump_id, 1);
+            let DataKind::Blobs(mut blobs) = item.kind else {
+                panic!("expected blobs");
+            };
+            let (oid, mut data) = blobs.next_blob().unwrap().unwrap();
+            assert_eq!(oid, 100);
+            let mut byte = [0u8; 1];
+            data.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"b");
+        }
+        {
+            let item = reader.next_data().unwrap().unwrap();
+            assert_eq!(item.entry.dump_id, 2);
+            let DataKind::Table(mut data) = item.kind else {
+                panic!("expected table data");
+            };
+            let mut rows = Vec::new();
+            data.read_to_end(&mut rows).unwrap();
+            assert_eq!(rows, b"1\tAlice\n");
+        }
+        assert!(reader.next_data().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_chunk_lengths_fit_in_a_one_byte_integer() {
+        let mut out = Vec::new();
+        let mut chunks = ChunkWriter::new(&mut out, 1);
+        chunks.write_all(&[b'x'; 256]).unwrap();
+        chunks.finish().unwrap();
+        // Chunks of 255 and 1 bytes, then the terminator; each length is a
+        // sign byte and one magnitude byte.
+        assert_eq!(out.len(), 2 + 255 + 2 + 1 + 2);
+        assert_eq!(&out[..2], [0, 255]);
     }
 }

@@ -1,11 +1,7 @@
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
-use libpgdump::dump::detect_file_format;
 use libpgdump::error::Result;
-use libpgdump::format::{ArchiveMetadata, custom, directory, tar};
-use libpgdump::{Format, OffsetState};
+use libpgdump::{ArchiveMetadata, ArchiveReader};
 
 /// A simple utility to print archive header and TOC entries without loading data blocks.
 fn main() {
@@ -34,24 +30,9 @@ fn run() -> Result<()> {
     }
 
     let path = Path::new(&path_arg);
-    let metadata = load_metadata(path)?;
+    let metadata = ArchiveReader::open(path)?.into_metadata();
     print_metadata(path, &metadata);
     Ok(())
-}
-
-fn load_metadata(path: &Path) -> Result<ArchiveMetadata> {
-    match detect_file_format(path)? {
-        Format::Tar => tar::read_metadata(path),
-        Format::Directory => directory::read_metadata(path),
-        Format::Custom => {
-            let file = File::open(path)?;
-            let mut reader = BufReader::new(file);
-            custom::read_metadata(&mut reader)
-        }
-        _ => unreachable!(
-            "detect_file_format should only return Tar, Directory, or Custom for files"
-        ),
-    }
 }
 
 fn print_metadata(path: &Path, metadata: &ArchiveMetadata) {
@@ -81,13 +62,7 @@ fn print_metadata(path: &Path, metadata: &ArchiveMetadata) {
     );
 
     for entry in &metadata.entries {
-        let has_data = if entry.filename.is_some()
-            || (entry.had_dumper && entry.data_state != OffsetState::NoData)
-        {
-            "yes"
-        } else {
-            "no"
-        };
+        let has_data = if entry.has_data() { "yes" } else { "no" };
 
         println!(
             "{:<6} {:<8} {:<20} {:<20} {:<30} {:<8} {:>4}",

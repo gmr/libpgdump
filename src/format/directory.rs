@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,25 +17,6 @@ use crate::types::{
 };
 use crate::version::{ArchiveVersion, MAX_VERSION, MIN_VERSION};
 use flate2::read::GzDecoder;
-
-/// Read a directory format archive from the given path.
-pub fn read_archive(dir: &Path) -> Result<ArchiveData> {
-    let metadata = read_metadata(dir)?;
-
-    // Read data files and blobs from the directory
-    let (data, blobs) = read_data_files(dir, &metadata.header, &metadata.entries)?;
-
-    Ok(ArchiveData {
-        header: metadata.header,
-        timestamp: metadata.timestamp,
-        dbname: metadata.dbname,
-        server_version: metadata.server_version,
-        dump_version: metadata.dump_version,
-        entries: metadata.entries,
-        data,
-        blobs,
-    })
-}
 
 /// Read only archive metadata (header and TOC) from a directory archive.
 pub fn read_metadata(dir: &Path) -> Result<ArchiveMetadata> {
@@ -70,7 +50,8 @@ pub(crate) fn read_toc_data(toc_data: &[u8], format: Format) -> Result<ArchiveMe
         )));
     }
 
-    let mut entries = Vec::with_capacity(toc_count as usize);
+    // Not sized from toc_count: it is untrusted input.
+    let mut entries = Vec::new();
     for _ in 0..toc_count {
         entries.push(read_entry(&mut r, &header)?);
     }
@@ -121,7 +102,21 @@ pub fn write_archive(dir: &Path, archive: &ArchiveData) -> Result<()> {
     write_int(&mut toc_file, entry_count, toc_header.int_size)?;
 
     for entry in &archive.entries {
-        write_entry(&mut toc_file, entry, &toc_header)?;
+        // pg_restore opens the blobs TOC by the stored name. A tar archive
+        // stores `<dump_id>.dat` there, so store the name that is written.
+        if entry.desc == ObjectType::Blobs && archive.header.format == Format::Directory {
+            let filename = Some(blob_toc_filename(entry)?);
+            write_entry(
+                &mut toc_file,
+                &Entry {
+                    filename,
+                    ..entry.clone()
+                },
+                &toc_header,
+            )?;
+        } else {
+            write_entry(&mut toc_file, entry, &toc_header)?;
+        }
     }
 
     // Write data files
@@ -431,7 +426,10 @@ fn write_entry<W: Write>(w: &mut W, entry: &Entry, header: &Header) -> Result<()
 // -- Data file reading/writing --
 
 /// Try to find a data file with any compression extension.
-fn find_data_file(dir: &Path, base_name: &str) -> Option<(PathBuf, CompressionAlgorithm)> {
+pub(crate) fn find_data_file(
+    dir: &Path,
+    base_name: &str,
+) -> Option<(PathBuf, CompressionAlgorithm)> {
     let candidates = [
         (base_name.to_string(), CompressionAlgorithm::None),
         (format!("{base_name}.gz"), CompressionAlgorithm::Gzip),
@@ -447,49 +445,9 @@ fn find_data_file(dir: &Path, base_name: &str) -> Option<(PathBuf, CompressionAl
     None
 }
 
-/// Read all data files and blobs from the directory.
-#[allow(clippy::type_complexity)]
-fn read_data_files(
-    dir: &Path,
-    header: &Header,
-    entries: &[Entry],
-) -> Result<(HashMap<i32, Vec<u8>>, HashMap<i32, Vec<Blob>>)> {
-    let mut data_map: HashMap<i32, Vec<u8>> = HashMap::new();
-    let mut blob_map: HashMap<i32, Vec<Blob>> = HashMap::new();
-
-    for entry in entries {
-        let filename = match &entry.filename {
-            Some(f) if !f.is_empty() => f,
-            _ => continue,
-        };
-
-        if entry.desc == ObjectType::Blobs {
-            // Read blob TOC file and individual blob files
-            let blobs = read_blob_toc(dir, header, filename)?;
-            if !blobs.is_empty() {
-                blob_map.insert(entry.dump_id, blobs);
-            }
-        } else {
-            // Read data file (try with compression extensions)
-            let base_name = filename.as_str();
-            let (file_path, file_compression) =
-                find_data_file(dir, base_name).ok_or_else(|| {
-                    Error::DataIntegrity(format!(
-                        "data file not found: {base_name} in {}",
-                        dir.display()
-                    ))
-                })?;
-            let raw = fs::read(&file_path)?;
-            let data = decompress_file_data(&raw, file_compression)?;
-            data_map.insert(entry.dump_id, data);
-        }
-    }
-
-    Ok((data_map, blob_map))
-}
-
-/// Parse a blobs TOC file and read individual blob data files.
-fn read_blob_toc(dir: &Path, _header: &Header, toc_filename: &str) -> Result<Vec<Blob>> {
+/// Parse a blobs TOC file into the OID and data file name of each large
+/// object. Each line is `<oid> <filename>`.
+pub(crate) fn read_blob_toc(dir: &Path, toc_filename: &str) -> Result<Vec<(i32, String)>> {
     let toc_path = dir.join(toc_filename);
     if !toc_path.exists() {
         return Err(Error::DataIntegrity(format!(
@@ -498,18 +456,18 @@ fn read_blob_toc(dir: &Path, _header: &Header, toc_filename: &str) -> Result<Vec
         )));
     }
 
-    let file = fs::File::open(&toc_path)?;
-    let reader = BufReader::new(file);
-    let mut blobs = Vec::new();
+    parse_blob_toc(BufReader::new(fs::File::open(&toc_path)?))
+}
 
-    for line in reader.lines() {
+/// Parse the lines of a blobs TOC.
+pub(crate) fn parse_blob_toc<R: BufRead>(toc: R) -> Result<Vec<(i32, String)>> {
+    let mut blobs = Vec::new();
+    for line in toc.lines() {
         let line = line?;
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-
-        // Format: "<oid> <filename>"
         let mut parts = line.splitn(2, ' ');
         let oid: i32 = parts
             .next()
@@ -518,42 +476,22 @@ fn read_blob_toc(dir: &Path, _header: &Header, toc_filename: &str) -> Result<Vec
         let blob_filename = parts
             .next()
             .ok_or_else(|| Error::DataIntegrity(format!("missing blob filename: {line}")))?;
-
-        if let Some((file_path, file_compression)) = find_data_file(dir, blob_filename) {
-            let raw = fs::read(&file_path)?;
-            let data = decompress_file_data(&raw, file_compression)?;
-            blobs.push(Blob { oid, data });
-        } else {
-            return Err(Error::DataIntegrity(format!(
-                "blob data file not found: {blob_filename} in {}",
-                dir.display()
-            )));
-        }
+        blobs.push((oid, blob_filename.to_string()));
     }
-
     Ok(blobs)
 }
 
-/// Decompress file data based on the detected compression algorithm.
+/// Wrap `reader` to decompress a data file.
 ///
-/// Directory format files use gzip framing (not raw zlib), so we use
-/// `GzDecoder` for `.gz` files and the standard compress module for others.
-fn decompress_file_data(raw: &[u8], compression: CompressionAlgorithm) -> Result<Vec<u8>> {
+/// Directory format files use gzip framing (not raw zlib), so `.gz` files
+/// use `GzDecoder`, and other files the standard compress module.
+pub(crate) fn file_decompressor<'a, R: Read + 'a>(
+    compression: CompressionAlgorithm,
+    reader: R,
+) -> Result<Box<dyn Read + 'a>> {
     match compression {
-        CompressionAlgorithm::None => Ok(raw.to_vec()),
-        CompressionAlgorithm::Gzip => {
-            let mut decoder = GzDecoder::new(raw);
-            let mut decompressed = Vec::new();
-            decoder.read_to_end(&mut decompressed)?;
-            Ok(decompressed)
-        }
-        _ => {
-            let cursor = Cursor::new(raw);
-            let mut decompressor = compress::decompressor(compression, cursor)?;
-            let mut decompressed = Vec::new();
-            decompressor.read_to_end(&mut decompressed)?;
-            Ok(decompressed)
-        }
+        CompressionAlgorithm::Gzip => Ok(Box::new(GzDecoder::new(reader))),
+        _ => compress::decompressor(compression, reader),
     }
 }
 
@@ -588,10 +526,12 @@ fn write_data_file(path: &Path, header: &Header, data: &[u8]) -> Result<()> {
         _ => {
             let mut comp = compress::compressor(header.compression, &mut writer)?;
             comp.write_all(data)?;
-            comp.flush()?;
+            comp.finish()?;
         }
     }
 
+    // A BufWriter ignores write errors when it is dropped.
+    writer.flush()?;
     Ok(())
 }
 
@@ -603,11 +543,26 @@ fn write_data_file(path: &Path, header: &Header, data: &[u8]) -> Result<()> {
 ///
 /// The name comes from the archive being read, so it is rejected unless it is a
 /// single plain filename; otherwise it could write outside the output directory.
+/// A name that could also be a data, blob, `toc.dat` or `restore.sql` file is
+/// rejected too, because a reader could not tell the two files apart.
+///
+/// The tar format stores `<dumpid>.dat` for each entry with data, BLOBS
+/// entries too. That name is not the blob TOC file, so it gets the modern form.
 pub(crate) fn blob_toc_filename(entry: &Entry) -> Result<String> {
     let name = match entry.filename.as_deref() {
-        Some(name) if !name.is_empty() => name,
+        Some(name) if !name.is_empty() && name != format!("{}.dat", entry.dump_id) => name,
         _ => return Ok(format!("blobs_{}.toc", entry.dump_id)),
     };
+
+    let base = [".gz", ".lz4", ".zst"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .unwrap_or(name);
+    if base.ends_with(".dat") || name == "restore.sql" {
+        return Err(Error::DataIntegrity(format!(
+            "blob TOC filename {name} can collide with another archive file"
+        )));
+    }
 
     let mut components = Path::new(name).components();
     match (components.next(), components.next()) {
@@ -646,6 +601,14 @@ fn write_blob_files(dir: &Path, header: &Header, entry: &Entry, blobs: &[Blob]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::ArchiveReader;
+    use std::collections::HashMap;
+
+    /// Read a whole archive, as `Dump::load` does.
+    fn read_archive(dir: &Path) -> Result<ArchiveData> {
+        ArchiveReader::open(dir)?.read_all()
+    }
+
     use crate::types::OffsetState;
     use crate::types::Timestamp;
 
@@ -965,7 +928,7 @@ mod tests {
     }
 
     /// A blob TOC filename from the archive must not escape the output
-    /// directory.
+    /// directory or collide with another archive file.
     #[test]
     fn test_blob_toc_filename_rejects_path_traversal() {
         let mut entry = Entry {
@@ -995,7 +958,19 @@ mod tests {
         entry.filename = None;
         assert_eq!(blob_toc_filename(&entry).unwrap(), "blobs_1.toc");
 
-        for name in ["../escape.toc", "/etc/passwd", "sub/blobs.toc"] {
+        // The tar format stores <dumpid>.dat for BLOBS entries.
+        entry.filename = Some("1.dat".to_string());
+        assert_eq!(blob_toc_filename(&entry).unwrap(), "blobs_1.toc");
+
+        for name in [
+            "../escape.toc",
+            "/etc/passwd",
+            "sub/blobs.toc",
+            "blob_300.dat",
+            "300.dat.gz",
+            "toc.dat",
+            "restore.sql",
+        ] {
             entry.filename = Some(name.to_string());
             assert!(
                 blob_toc_filename(&entry).is_err(),

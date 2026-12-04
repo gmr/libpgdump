@@ -35,4 +35,9 @@ impl Entry {
     pub fn computed_section(&self) -> Section {
         self.desc.section()
     }
+
+    /// Whether the TOC says that the archive has data for this entry.
+    pub fn has_data(&self) -> bool {
+        self.had_dumper && self.data_state != OffsetState::NoData
+    }
 }

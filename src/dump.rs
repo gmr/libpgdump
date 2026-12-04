@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
 use std::path::Path;
 
 use crate::entry::Entry;
 use crate::error::{Error, Result};
-use crate::format::custom;
+use crate::format::ArchiveMetadata;
 use crate::format::directory;
 use crate::format::tar;
 use crate::header::Header;
@@ -14,6 +13,7 @@ use crate::types::{
     ArchiveData, Blob, CompressionAlgorithm, Format, ObjectType, OffsetState, Timestamp,
 };
 use crate::version::{self, ArchiveVersion};
+use crate::writer::ArchiveWriter;
 
 /// A PostgreSQL dump archive.
 #[derive(Debug)]
@@ -38,19 +38,7 @@ impl Dump {
     /// - File starting with `PGDMP` → custom format (`-Fc`)
     /// - File with ustar header → tar format (`-Ft`)
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
-        let archive = match detect_file_format(path)? {
-            Format::Tar => tar::read_archive(path)?,
-            Format::Directory => directory::read_archive(path)?,
-            Format::Custom => {
-                let file = File::open(path)?;
-                let mut reader = BufReader::new(file);
-                custom::read_archive(&mut reader)?
-            }
-            Format::Files => unreachable!(),
-            Format::Null => unreachable!(),
-            Format::Unknown => unreachable!(),
-        };
+        let archive = crate::reader::ArchiveReader::open(path)?.read_all()?;
         Ok(Self::from_archive_data(archive))
     }
 
@@ -145,34 +133,36 @@ impl Dump {
     /// For directory format (`-Fd`), writes directly to the directory.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let path = path.as_ref();
-        let archive = self.to_archive_data();
+        match self.header.format {
+            Format::Directory => directory::write_archive(path, &self.to_archive_data()),
+            Format::Tar => tar::write_archive(path, &self.to_archive_data()),
+            _ => self.write_custom(path),
+        }
+    }
 
-        if self.header.format == Format::Directory {
-            directory::write_archive(path, &archive)
-        } else if self.header.format == Format::Tar {
-            tar::write_archive(path, &archive)
-        } else {
-            let tmp_path = path.with_extension("tmp");
-            let result = (|| {
-                let file = File::create(&tmp_path)?;
-                let mut writer = BufWriter::new(file);
-                custom::write_archive(&mut writer, &archive)?;
-                writer
-                    .into_inner()
-                    .map_err(|e| Error::Io(e.into_error()))?
-                    .sync_all()?;
-                Ok(())
-            })();
-            match result {
-                Ok(()) => {
-                    std::fs::rename(&tmp_path, path)?;
-                    Ok(())
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    Err(e)
-                }
-            }
+    /// Write the custom format through [`ArchiveWriter`], from the data in
+    /// memory, without a copy of it.
+    fn write_custom(&self, path: &Path) -> Result<()> {
+        let metadata = self.metadata();
+        let writer = ArchiveWriter::create(path, Format::Custom, &metadata)?;
+        crate::writer::write_entries(writer, &metadata.entries, &self.data, &self.blobs)?;
+        Ok(())
+    }
+
+    /// The header and TOC to save, sorted when the order is not already
+    /// authoritative.
+    fn metadata(&self) -> ArchiveMetadata {
+        let mut entries = self.entries.clone();
+        if self.sort_on_save {
+            sort::sort_entries(&mut entries);
+        }
+        ArchiveMetadata {
+            header: self.header.clone(),
+            timestamp: self.timestamp.clone(),
+            dbname: self.dbname.clone(),
+            server_version: self.server_version.clone(),
+            dump_version: self.dump_version.clone(),
+            entries,
         }
     }
 
@@ -188,33 +178,26 @@ impl Dump {
     }
 
     fn to_archive_data(&self) -> ArchiveData {
-        let mut entries = self.entries.clone();
-
-        // Sort entries using weighted topological sort (matching pg_dump)
-        if self.sort_on_save {
-            sort::sort_entries(&mut entries);
-        }
+        let mut metadata = self.metadata();
 
         // For directory and tar formats, ensure entries have filenames
-        if self.header.format == Format::Directory || self.header.format == Format::Tar {
-            for entry in &mut entries {
-                if entry.filename.is_none() {
-                    if self.data.contains_key(&entry.dump_id) {
-                        entry.filename = Some(format!("{}.dat", entry.dump_id));
-                    } else if self.blobs.contains_key(&entry.dump_id) {
-                        entry.filename = Some(format!("blobs_{}.toc", entry.dump_id));
-                    }
+        for entry in &mut metadata.entries {
+            if entry.filename.is_none() {
+                if self.data.contains_key(&entry.dump_id) {
+                    entry.filename = Some(format!("{}.dat", entry.dump_id));
+                } else if self.blobs.contains_key(&entry.dump_id) {
+                    entry.filename = Some(format!("blobs_{}.toc", entry.dump_id));
                 }
             }
         }
 
         ArchiveData {
-            header: self.header.clone(),
-            timestamp: self.timestamp.clone(),
-            dbname: self.dbname.clone(),
-            server_version: self.server_version.clone(),
-            dump_version: self.dump_version.clone(),
-            entries,
+            header: metadata.header,
+            timestamp: metadata.timestamp,
+            dbname: metadata.dbname,
+            server_version: metadata.server_version,
+            dump_version: metadata.dump_version,
+            entries: metadata.entries,
             data: self.data.clone(),
             blobs: self.blobs.clone(),
         }
@@ -489,22 +472,24 @@ pub fn detect_file_format(path: &Path) -> Result<Format> {
     }
     use std::io::Read;
 
-    let mut file = File::open(path)?;
-    let mut buf = [0u8; 265];
-    let n = file.read(&mut buf)?;
+    let mut buf = Vec::with_capacity(265);
+    File::open(path)?.take(265).read_to_end(&mut buf)?;
+    Ok(format_from_magic(&buf))
+}
 
-    if n >= 5 && &buf[..5] == b"PGDMP" {
-        return Ok(Format::Custom);
+/// Detect the format from the first bytes of a file.
+pub(crate) fn format_from_magic(buf: &[u8]) -> Format {
+    if buf.starts_with(b"PGDMP") {
+        return Format::Custom;
     }
-    if n >= 263 && &buf[257..263] == b"ustar\0" {
-        return Ok(Format::Tar);
+    if buf.len() >= 263 && &buf[257..263] == b"ustar\0" {
+        return Format::Tar;
     }
     // GNU tar variant
-    if n >= 265 && &buf[257..265] == b"ustar  \0" {
-        return Ok(Format::Tar);
+    if buf.len() >= 265 && &buf[257..265] == b"ustar  \0" {
+        return Format::Tar;
     }
-
-    Ok(Format::Custom) // default fallback
+    Format::Custom // default fallback
 }
 
 fn now_timestamp() -> Timestamp {

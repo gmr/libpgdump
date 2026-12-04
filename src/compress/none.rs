@@ -35,3 +35,9 @@ impl<W: Write> Write for NoneCompressor<W> {
         self.inner.flush()
     }
 }
+
+impl<W: Write> super::Compressor<W> for NoneCompressor<W> {
+    fn finish(self: Box<Self>) -> std::io::Result<W> {
+        Ok(self.inner)
+    }
+}

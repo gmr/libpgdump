@@ -348,6 +348,33 @@ fn test_read_blobs_from_fixture() {
     }
 }
 
+/// pg_dump's tar format stores `<dump_id>.dat` as the filename of a BLOBS
+/// entry. Saving that dump as tar or directory must still work.
+#[test]
+fn test_pg_dump_tar_blobs_save_as_tar_and_directory() {
+    let Some(path) = fixture_path("dump.tar") else {
+        eprintln!("Skipping: fixture not found. Run `just bootstrap` to generate.");
+        return;
+    };
+    let original = libpgdump::load(&path).expect("failed to load dump");
+    let blobs = original.blobs();
+    assert!(!blobs.is_empty(), "fixture should contain blobs");
+    let mut dump = libpgdump::load(&path).expect("failed to load dump");
+
+    dump.set_format(libpgdump::Format::Tar);
+    let tar = tempfile::NamedTempFile::new().expect("failed to create temp file");
+    dump.save(tar.path()).expect("failed to save tar dump");
+    let reloaded = libpgdump::load(tar.path()).expect("failed to reload tar dump");
+    assert_eq!(reloaded.blobs(), blobs);
+
+    dump.set_format(libpgdump::Format::Directory);
+    let dir = tempfile::TempDir::new().expect("failed to create temp dir");
+    dump.save(dir.path())
+        .expect("failed to save directory dump");
+    let reloaded = libpgdump::load(dir.path()).expect("failed to reload directory dump");
+    assert_eq!(reloaded.blobs(), blobs);
+}
+
 #[test]
 fn test_round_trip_directory_format() {
     let mut dump = libpgdump::new("testdb", "UTF8", "17.0").expect("failed to create dump");

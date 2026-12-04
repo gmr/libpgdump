@@ -5,12 +5,12 @@
 //! when either is missing.
 
 mod common;
-use common::{data_path, fixture_path};
+use common::{copy_archive, data_path, fixture_path};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use libpgdump::{CompressionAlgorithm, Format};
+use libpgdump::{ArchiveReader, ArchiveWriter, CompressionAlgorithm, Format};
 
 /// Run pg_restore with the given arguments, or `None` if pg_restore is missing.
 fn pg_restore(args: &[&str]) -> Option<std::process::Output> {
@@ -192,4 +192,23 @@ fn test_pg_restore_reads_compressed_legacy_archive() {
             );
         }
     }
+}
+
+/// A custom archive streamed to output that cannot seek has no data
+/// offsets, as `pg_dump -Fc | cat` writes. pg_restore must read it.
+#[test]
+fn test_pg_restore_reads_streamed_custom() {
+    let Some(source) = bootstrap_fixture("dump.tar") else {
+        return;
+    };
+    let reader = ArchiveReader::open(&source).unwrap();
+    let metadata = reader.metadata().clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streamed.dump");
+    let file = std::fs::File::create(&path).unwrap();
+    copy_archive(
+        reader,
+        ArchiveWriter::new(file, Format::Custom, &metadata).unwrap(),
+    );
+    assert_readable(&path);
 }

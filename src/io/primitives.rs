@@ -4,14 +4,14 @@ use crate::error::{Error, Result};
 use crate::types::{OffsetState, Timestamp};
 
 /// Read a single byte.
-pub fn read_byte<R: Read>(r: &mut R) -> Result<u8> {
+pub fn read_byte<R: Read + ?Sized>(r: &mut R) -> Result<u8> {
     let mut buf = [0u8; 1];
     r.read_exact(&mut buf)?;
     Ok(buf[0])
 }
 
 /// Write a single byte.
-pub fn write_byte<W: Write>(w: &mut W, byte: u8) -> Result<()> {
+pub fn write_byte<W: Write + ?Sized>(w: &mut W, byte: u8) -> Result<()> {
     w.write_all(&[byte])?;
     Ok(())
 }
@@ -19,7 +19,7 @@ pub fn write_byte<W: Write>(w: &mut W, byte: u8) -> Result<()> {
 /// Read a pg_dump integer.
 ///
 /// Format: 1 sign byte (0=positive, 1=negative) + `int_size` magnitude bytes (LSB first).
-pub fn read_int<R: Read>(r: &mut R, int_size: u8) -> Result<i32> {
+pub fn read_int<R: Read + ?Sized>(r: &mut R, int_size: u8) -> Result<i32> {
     let sign = read_byte(r)?;
     let mut val: u32 = 0;
     for i in 0..int_size {
@@ -37,7 +37,7 @@ pub fn read_int<R: Read>(r: &mut R, int_size: u8) -> Result<i32> {
 /// Write a pg_dump integer.
 ///
 /// Format: 1 sign byte (0=positive, 1=negative) + `int_size` magnitude bytes (LSB first).
-pub fn write_int<W: Write>(w: &mut W, value: i32, int_size: u8) -> Result<()> {
+pub fn write_int<W: Write + ?Sized>(w: &mut W, value: i32, int_size: u8) -> Result<()> {
     let sign: u8 = if value < 0 { 1 } else { 0 };
     write_byte(w, sign)?;
     let magnitude = value.unsigned_abs();
@@ -61,8 +61,12 @@ pub fn read_string<R: Read>(r: &mut R, int_size: u8) -> Result<Option<String>> {
     if len == 0 {
         return Ok(Some(String::new()));
     }
-    let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf)?;
+    // Not sized from len: it is untrusted input, and can be up to 2 GiB.
+    let mut buf = Vec::new();
+    r.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len as usize {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
     Ok(Some(String::from_utf8(buf)?))
 }
 
@@ -196,6 +200,16 @@ mod tests {
             read_string(&mut Cursor::new(&buf), 4).unwrap(),
             Some("hello".to_string())
         );
+    }
+
+    #[test]
+    fn test_read_string_longer_than_input_is_error() {
+        // A length of i32::MAX with 5 bytes of data must fail, not
+        // allocate 2 GiB first.
+        let mut buf = Vec::new();
+        write_int(&mut buf, i32::MAX, 4).unwrap();
+        buf.extend_from_slice(b"hello");
+        assert!(read_string(&mut Cursor::new(&buf), 4).is_err());
     }
 
     #[test]
