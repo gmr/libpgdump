@@ -287,9 +287,15 @@ fn suffix(compression: CompressionAlgorithm) -> &'static str {
     }
 }
 
-/// The blobs TOC filename that pg_dump 17 and later gives a BLOBS entry.
-pub(crate) fn blobs_toc_name(dump_id: i32) -> String {
-    format!("blobs_{dump_id}.toc")
+/// The blobs TOC filename that pg_dump gives a BLOBS entry: `blobs.toc`
+/// before archive version 1.16 (PostgreSQL 17), `blobs_<dump_id>.toc` from
+/// then on. pg_restore before 17 always opens `blobs.toc`.
+pub(crate) fn default_blob_toc_name(dump_id: i32, version: ArchiveVersion) -> String {
+    if version < ArchiveVersion::new(1, 16, 0) {
+        "blobs.toc".to_string()
+    } else {
+        format!("blobs_{dump_id}.toc")
+    }
 }
 
 /// Parse a blobs TOC file into the OID and data file name of each large
@@ -357,12 +363,47 @@ fn file_compressor<'a, W: Write + 'a>(
     }
 }
 
+/// The `toc.dat` of a directory or tar archive, and for a directory archive
+/// the blobs TOC filename of each BLOBS entry with data.
+///
+/// Data files get the names that pg_dump gives them, not the names the TOC
+/// entries hold: `<dump_id>.dat` for table data. A directory archive stores
+/// the blobs TOC name from [`blob_toc_filename`], because pg_restore opens
+/// it by that name. A tar archive stores `<dump_id>.dat`, as for every entry
+/// with data, and its blobs TOC member has pg_dump's name.
+pub(crate) fn toc_dat(
+    metadata: &ArchiveMetadata,
+    format: Format,
+) -> Result<(Vec<u8>, HashMap<i32, String>)> {
+    // toc.dat stores archTar(3), for directory archives also.
+    let header = Header {
+        format: Format::Tar,
+        ..metadata.header.clone()
+    };
+    let mut toc = Vec::new();
+    custom::write_toc_start(&mut toc, &header, metadata)?;
+    let mut blob_tocs = HashMap::new();
+    for entry in &metadata.entries {
+        let data_name = format!("{}.dat", entry.dump_id);
+        let filename = if !entry.has_data() {
+            // pg_restore's _ReadExtraToc calls strlen() on this value, so an
+            // entry with no data file has an empty string.
+            String::new()
+        } else if entry.desc == ObjectType::Blobs && format == Format::Directory {
+            let name = blob_toc_filename(entry, header.version)?;
+            blob_tocs.insert(entry.dump_id, name.clone());
+            name
+        } else {
+            data_name
+        };
+        custom::write_entry(&mut toc, entry, &header)?;
+        write_string(&mut toc, Some(&filename), header.int_size)?;
+    }
+    Ok((toc, blob_tocs))
+}
+
 /// Writes a directory archive: a file for each entry's data, then
 /// `toc.dat`.
-///
-/// It also writes the files of a tar archive, for the tar writer to put
-/// together. The two differ only in the filename that the TOC stores for a
-/// BLOBS entry.
 pub(crate) struct DirectoryWriter {
     dir: PathBuf,
     compression: CompressionAlgorithm,
@@ -374,51 +415,12 @@ pub(crate) struct DirectoryWriter {
 
 impl DirectoryWriter {
     /// Make `dir` when it does not exist, and prepare `toc.dat`.
-    ///
-    /// Data files get the names that pg_dump gives them, not the names the
-    /// TOC entries hold: `<dump_id>.dat` for table data, and the blobs TOC
-    /// name from [`blob_toc_filename`].
-    pub(crate) fn create(dir: &Path, metadata: &ArchiveMetadata, format: Format) -> Result<Self> {
-        // toc.dat stores archTar(3), for directory archives also.
-        let header = Header {
-            format: Format::Tar,
-            ..metadata.header.clone()
-        };
-        let mut toc = Vec::new();
-        custom::write_toc_start(&mut toc, &header, metadata)?;
-        let mut blob_tocs = HashMap::new();
-        for entry in &metadata.entries {
-            let data_name = format!("{}.dat", entry.dump_id);
-            let filename = if !entry.has_data() {
-                // pg_restore's _ReadExtraToc calls strlen() on this value,
-                // so an entry with no data file has an empty string.
-                String::new()
-            } else if entry.desc == ObjectType::Blobs {
-                // pg_restore opens a directory archive's blobs TOC by the
-                // stored name. A tar archive stores <dump_id>.dat, as for
-                // every entry with data, and its blobs TOC member has
-                // pg_dump's name.
-                let toc_name = if format == Format::Directory {
-                    blob_toc_filename(entry, header.version)?
-                } else {
-                    blobs_toc_name(entry.dump_id)
-                };
-                blob_tocs.insert(entry.dump_id, toc_name.clone());
-                if format == Format::Directory {
-                    toc_name
-                } else {
-                    data_name
-                }
-            } else {
-                data_name
-            };
-            custom::write_entry(&mut toc, entry, &header)?;
-            write_string(&mut toc, Some(&filename), header.int_size)?;
-        }
+    pub(crate) fn create(dir: &Path, metadata: &ArchiveMetadata) -> Result<Self> {
+        let (toc, blob_tocs) = toc_dat(metadata, Format::Directory)?;
         fs::create_dir_all(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
-            compression: header.compression,
+            compression: metadata.header.compression,
             toc,
             blob_tocs,
         })
@@ -522,8 +524,7 @@ impl BlobSink for BlobFiles<'_> {
 pub(crate) fn blob_toc_filename(entry: &Entry, version: ArchiveVersion) -> Result<String> {
     let name = match entry.filename.as_deref() {
         Some(name) if !name.is_empty() && name != format!("{}.dat", entry.dump_id) => name,
-        _ if version < ArchiveVersion::new(1, 16, 0) => return Ok("blobs.toc".to_string()),
-        _ => return Ok(blobs_toc_name(entry.dump_id)),
+        _ => return Ok(default_blob_toc_name(entry.dump_id, version)),
     };
 
     let base = ALGORITHMS[1..]

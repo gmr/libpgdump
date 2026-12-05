@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::format::ArchiveMetadata;
 use crate::format::custom::{CustomWriter, OffsetPatch};
 use crate::format::directory::DirectoryWriter;
+use crate::format::tar::TarWriter;
 use crate::types::{Blob, Format, ObjectType};
 
 /// Writes an archive one entry at a time.
@@ -22,11 +23,12 @@ use crate::types::{Blob, Format, ObjectType};
 /// The TOC in `metadata` says which entries have data: an entry gets data
 /// when [`Entry::has_data`](crate::Entry::has_data) is true. Write the data
 /// of each of these entries once, and the data of no other entry. For
-/// [`seekable`](ArchiveWriter::seekable) and
-/// [`create`](ArchiveWriter::create) output, the data can come in any
-/// order. For [`new`](ArchiveWriter::new) output, write the data in TOC
-/// order, as pg_dump does: pg_restore cannot go back on an input that it
-/// cannot seek, such as a pipe.
+/// custom [`seekable`](ArchiveWriter::seekable) output and custom or
+/// directory [`create`](ArchiveWriter::create) output, the data can come in
+/// any order. For [`new`](ArchiveWriter::new) output and for the tar format,
+/// write the data in TOC order, as pg_dump does: pg_restore cannot go back
+/// on an input that it cannot seek, such as a pipe or a tar archive. Data
+/// out of TOC order is then an error.
 ///
 /// ```no_run
 /// use libpgdump::{ArchiveReader, ArchiveWriter, DataKind, Format};
@@ -60,8 +62,12 @@ pub struct ArchiveWriter<W: Write = File> {
     set_offsets: Option<SetOffsets<W>>,
     /// For [`create`](ArchiveWriter::create): the temporary file to rename.
     tmp: Option<TmpFile>,
-    /// What each TOC entry still expects.
-    toc: BTreeMap<i32, Expect>,
+    /// Each TOC entry's position in the TOC, and what it still expects.
+    toc: BTreeMap<i32, (usize, Expect)>,
+    /// The data must come in TOC order: for a pipe, and for the tar format.
+    ordered: bool,
+    /// The first TOC position that can get data next, when `ordered`.
+    next: usize,
     /// The entry whose data writer is not finished yet.
     open: Option<i32>,
 }
@@ -70,6 +76,7 @@ pub struct ArchiveWriter<W: Write = File> {
 enum Sink<W: Write> {
     Custom(CustomWriter<BufWriter<W>>),
     Directory(DirectoryWriter),
+    Tar(TarWriter<BufWriter<W>>),
 }
 
 /// The data of one entry, in a format-specific writer.
@@ -195,7 +202,7 @@ impl BlobWriter<'_> {
 impl ArchiveWriter<File> {
     /// Create an archive at `path`, and write its header and TOC.
     ///
-    /// A custom archive is written to a temporary file, which
+    /// A custom or tar archive is written to a temporary file, which
     /// [`finish`](ArchiveWriter::finish) renames to `path`. If the writer is
     /// dropped before `finish` completes, the temporary file is removed and
     /// `path` does not change.
@@ -210,7 +217,7 @@ impl ArchiveWriter<File> {
     ) -> Result<Self> {
         let path = path.as_ref();
         if format == Format::Directory {
-            let sink = Sink::Directory(DirectoryWriter::create(path, metadata, Format::Directory)?);
+            let sink = Sink::Directory(DirectoryWriter::create(path, metadata)?);
             return Ok(Self::with_sink(sink, metadata));
         }
         // Add ".tmp" to the full file name, so that the temporary path is
@@ -228,20 +235,19 @@ impl ArchiveWriter<File> {
         writer.tmp = Some(tmp);
         Ok(writer)
     }
-
-    /// Write the files of a tar archive into the directory `dir`, for the
-    /// tar writer to put together.
-    pub(crate) fn tar_files(dir: &Path, metadata: &ArchiveMetadata) -> Result<Self> {
-        let sink = Sink::Directory(DirectoryWriter::create(dir, metadata, Format::Tar)?);
-        Ok(Self::with_sink(sink, metadata))
-    }
 }
 
 impl<W: Write + Seek> ArchiveWriter<W> {
     /// Write a custom archive to `out`, which can seek. As pg_dump does for
     /// a file, [`finish`](ArchiveWriter::finish) goes back to set each data
     /// offset in the TOC, so that readers can seek to the data.
+    ///
+    /// A tar archive has no offsets to set, so this is the same as
+    /// [`new`](ArchiveWriter::new) for it.
     pub fn seekable(mut out: W, format: Format, metadata: &ArchiveMetadata) -> Result<Self> {
+        if format == Format::Tar {
+            return Self::new(out, format, metadata);
+        }
         let start = out.stream_position()?;
         let mut writer = Self::custom(out, start, format, metadata)?;
         writer.set_offsets = Some(set_offsets_at::<W>);
@@ -250,14 +256,26 @@ impl<W: Write + Seek> ArchiveWriter<W> {
 }
 
 impl<W: Write> ArchiveWriter<W> {
-    /// Write a custom archive to `out`, for example a pipe, and write its
-    /// header and TOC. As pg_dump does when it writes to a pipe, the TOC has
-    /// no data offsets, so readers must read the data in order.
+    /// Write a custom or tar archive to `out`, for example a pipe, and
+    /// write its header and TOC. As pg_dump does when it writes to a pipe,
+    /// a custom archive's TOC has no data offsets, so readers must read the
+    /// data in order.
+    ///
+    /// A tar archive keeps each member's data in a temporary file until the
+    /// member is complete, because a tar header holds the member's size.
+    /// Its data must come in TOC order.
     ///
     /// A directory archive is not a single stream; use
     /// [`create`](ArchiveWriter::create) for it.
     pub fn new(out: W, format: Format, metadata: &ArchiveMetadata) -> Result<Self> {
-        Self::custom(out, 0, format, metadata)
+        let mut writer = if format == Format::Tar {
+            let sink = Sink::Tar(TarWriter::new(BufWriter::new(out), metadata)?);
+            Self::with_sink(sink, metadata)
+        } else {
+            Self::custom(out, 0, format, metadata)?
+        };
+        writer.ordered = true;
+        Ok(writer)
     }
 
     fn custom(out: W, start: u64, format: Format, metadata: &ArchiveMetadata) -> Result<Self> {
@@ -269,14 +287,14 @@ impl<W: Write> ArchiveWriter<W> {
     }
 
     fn with_sink(sink: Sink<W>, metadata: &ArchiveMetadata) -> Self {
-        let toc = (metadata.entries.iter())
-            .map(|e| {
+        let toc = (metadata.entries.iter().enumerate())
+            .map(|(i, e)| {
                 let expect = match (e.has_data(), e.desc == ObjectType::Blobs) {
                     (false, _) => Expect::NoData,
                     (true, false) => Expect::Table,
                     (true, true) => Expect::Blobs,
                 };
-                (e.dump_id, expect)
+                (e.dump_id, (i, expect))
             })
             .collect();
         Self {
@@ -284,6 +302,8 @@ impl<W: Write> ArchiveWriter<W> {
             set_offsets: None,
             tmp: None,
             toc,
+            ordered: false,
+            next: 0,
             open: None,
         }
     }
@@ -294,6 +314,7 @@ impl<W: Write> ArchiveWriter<W> {
         let data: Box<dyn DataSink> = match &mut self.sink {
             Sink::Custom(writer) => Box::new(writer.table_data(dump_id)?),
             Sink::Directory(writer) => Box::new(writer.table_data(dump_id)?),
+            Sink::Tar(writer) => Box::new(writer.table_data(dump_id)?),
         };
         Ok(DataWriter {
             data,
@@ -308,6 +329,7 @@ impl<W: Write> ArchiveWriter<W> {
         let blobs: Box<dyn BlobSink> = match &mut self.sink {
             Sink::Custom(writer) => Box::new(writer.blobs(dump_id)?),
             Sink::Directory(writer) => Box::new(writer.blobs(dump_id)?),
+            Sink::Tar(writer) => Box::new(writer.blobs(dump_id)?),
         };
         Ok(BlobWriter {
             blobs,
@@ -319,7 +341,7 @@ impl<W: Write> ArchiveWriter<W> {
     /// Check that the TOC expects this data now, and mark it written.
     fn start(&mut self, dump_id: i32, kind: Expect) -> Result<()> {
         self.check_finished()?;
-        let expect = self
+        let (position, expect) = self
             .toc
             .get_mut(&dump_id)
             .ok_or(Error::InvalidDumpId(dump_id))?;
@@ -327,8 +349,12 @@ impl<W: Write> ArchiveWriter<W> {
             Expect::NoData => "the TOC says it has no data",
             Expect::Written => "its data was already written",
             e if e != kind => "the data is not of the kind its TOC entry has",
+            _ if self.ordered && *position < self.next => {
+                "this output needs the data in TOC order, and a later entry was already written"
+            }
             _ => {
                 *expect = Expect::Written;
+                self.next = *position + 1;
                 self.open = Some(dump_id);
                 return Ok(());
             }
@@ -354,7 +380,7 @@ impl<W: Write> ArchiveWriter<W> {
     pub fn finish(self) -> Result<()> {
         self.check_finished()?;
         if let Some((id, _)) =
-            (self.toc.iter()).find(|(_, e)| matches!(e, Expect::Table | Expect::Blobs))
+            (self.toc.iter()).find(|(_, (_, e))| matches!(e, Expect::Table | Expect::Blobs))
         {
             return Err(Error::DataIntegrity(format!(
                 "no data was written for dump_id {id}"
@@ -370,6 +396,12 @@ impl<W: Write> ArchiveWriter<W> {
                 out.flush()?;
             }
             Sink::Directory(writer) => writer.finish()?,
+            Sink::Tar(writer) => {
+                let out = writer.finish()?;
+                out.into_inner()
+                    .map_err(|e| Error::Io(e.into_error()))?
+                    .flush()?;
+            }
         }
         if let Some(tmp) = self.tmp {
             tmp.commit()?;
@@ -536,6 +568,67 @@ mod tests {
         let mut w = writer(&toc);
         w.table_data(table).unwrap().finish().unwrap();
         assert!(is_integrity(w.finish()));
+    }
+
+    /// Write the test data of `dump_id`, a table or the BLOBS entry.
+    fn write_test_data<W: Write>(w: &mut ArchiveWriter<W>, dump_id: i32, table: i32) -> Result<()> {
+        if dump_id == table {
+            let mut out = w.table_data(dump_id)?;
+            out.write_all(b"1\tAlice\n")?;
+            out.finish()
+        } else {
+            let mut out = w.blobs(dump_id)?;
+            out.add(100, &mut &b"one"[..])?;
+            out.add(200, &mut &b""[..])?;
+            out.finish()
+        }
+    }
+
+    #[test]
+    fn test_pipe_and_tar_outputs_need_toc_order() {
+        let (mut toc, table, blobs, _) = toc();
+        toc.header.compression = crate::types::CompressionAlgorithm::None;
+        let position = |id| toc.entries.iter().position(|e| e.dump_id == id);
+        let (first, second) = if position(table) < position(blobs) {
+            (table, blobs)
+        } else {
+            (blobs, table)
+        };
+
+        // Both outputs that need TOC order reject the entry, and keep
+        // their state: the entry can still be written in order.
+        for format in [Format::Tar, Format::Custom] {
+            let mut w = ArchiveWriter::new(Vec::new(), format, &toc).unwrap();
+            write_test_data(&mut w, second, table).unwrap();
+            assert!(matches!(
+                write_test_data(&mut w, first, table),
+                Err(Error::DataIntegrity(_))
+            ));
+            let mut w = ArchiveWriter::new(Vec::new(), format, &toc).unwrap();
+            write_test_data(&mut w, first, table).unwrap();
+            write_test_data(&mut w, second, table).unwrap();
+        }
+
+        // A custom output that can seek takes the data in any order.
+        let mut w = ArchiveWriter::seekable(Cursor::new(Vec::new()), Format::Custom, &toc).unwrap();
+        write_test_data(&mut w, second, table).unwrap();
+        write_test_data(&mut w, first, table).unwrap();
+        w.finish().unwrap();
+
+        // To a pipe, in TOC order.
+        let mut piped = Vec::new();
+        let mut w = ArchiveWriter::new(&mut piped, Format::Tar, &toc).unwrap();
+        write_test_data(&mut w, first, table).unwrap();
+        write_test_data(&mut w, second, table).unwrap();
+        w.finish().unwrap();
+        let archive = ArchiveReader::from_reader(piped.as_slice())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(archive.data[&table], b"1\tAlice\n");
+        let oids: Vec<i32> = archive.blobs[&blobs].iter().map(|b| b.oid).collect();
+        assert_eq!(oids, [100, 200]);
+        assert_eq!(archive.blobs[&blobs][0].data, b"one");
     }
 
     #[test]

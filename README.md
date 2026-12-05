@@ -117,9 +117,12 @@ Data that you do not read is skipped.
 
 `ArchiveWriter` writes an archive the same way, one entry at a time.
 `ArchiveWriter::create` writes a custom archive file, and sets the data
-offsets at the end, or a directory archive. `ArchiveWriter::new` writes a
-custom archive to any `Write`, such as stdout, without data offsets, as
-`pg_dump -Fc` does to a pipe.
+offsets at the end, a directory archive, or a tar archive file.
+`ArchiveWriter::new` writes a custom or tar archive to any `Write`, such as
+stdout. A custom archive written this way has no data offsets, as
+`pg_dump -Fc` does to a pipe. A tar archive keeps one member at a time in a
+temporary file, because a tar header holds the member's size. For these
+outputs the data must come in TOC order.
 
 ```rust
 use std::io::Write;
