@@ -181,6 +181,46 @@ fn test_round_trip_new_dump() {
 }
 
 #[test]
+fn test_table_data_keeps_empty_string_rows() {
+    let mut dump = libpgdump::new("testdb", "UTF8", "17.0").expect("failed to create dump");
+    let table_id = dump
+        .add_entry(
+            ObjectType::Table,
+            Some("public"),
+            Some("names"),
+            Some("postgres"),
+            Some("CREATE TABLE public.names (\n    name text\n);\n"),
+            Some("DROP TABLE public.names;\n"),
+            None,
+            &[],
+        )
+        .expect("failed to add table entry");
+    let data_id = dump
+        .add_entry(
+            ObjectType::TableData,
+            Some("public"),
+            Some("names"),
+            Some("postgres"),
+            None,
+            None,
+            Some("COPY public.names (name) FROM stdin;\n"),
+            &[table_id],
+        )
+        .expect("failed to add table data entry");
+
+    // Rows: "a", the empty string, NULL, "b". pg_dump ends the data with the
+    // end-of-data marker followed by blank lines.
+    dump.set_entry_data(data_id, b"a\n\n\\N\nb\n\\.\n\n\n".to_vec())
+        .expect("failed to set entry data");
+
+    let rows: Vec<&str> = dump
+        .table_data("public", "names")
+        .expect("failed to get table data")
+        .collect();
+    assert_eq!(rows, ["a", "", "\\N", "b"]);
+}
+
+#[test]
 fn test_round_trip_compressed_new_dump() {
     let mut dump = libpgdump::new("testdb", "UTF8", "17.0").expect("failed to create dump");
     dump.set_compression(libpgdump::CompressionAlgorithm::Gzip);
