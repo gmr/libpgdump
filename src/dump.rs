@@ -233,7 +233,9 @@ impl Dump {
 
     /// Iterate over table data rows for the given namespace and table.
     ///
-    /// Each yielded item is a line from the COPY data (without the trailing newline).
+    /// Each yielded item is a line from the COPY data (without the trailing
+    /// newline), up to the `\.` end-of-data marker. An empty line is a row: a
+    /// single-column row whose value is the empty string.
     pub fn table_data(&self, namespace: &str, table: &str) -> Result<impl Iterator<Item = &str>> {
         let entry = self
             .entries
@@ -257,9 +259,7 @@ impl Dump {
         let text = std::str::from_utf8(data)
             .map_err(|e| Error::DataIntegrity(format!("invalid UTF-8 in table data: {e}")))?;
 
-        Ok(text
-            .lines()
-            .filter(|line| !line.is_empty() && *line != "\\."))
+        Ok(text.lines().take_while(|line| *line != "\\."))
     }
 
     /// Iterate over all large objects (blobs) across all BLOBS entries.
